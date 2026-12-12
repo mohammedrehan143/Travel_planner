@@ -392,7 +392,8 @@ CREATE TRIGGER on_auth_user_updated
 -- ---------------------------------------------------------------------
 -- 12. HELPER VIEW: User Trips Organized by Mobile Number
 -- ---------------------------------------------------------------------
-CREATE OR REPLACE VIEW public.v_trips_by_mobile AS
+CREATE OR REPLACE VIEW public.v_trips_by_mobile
+WITH (security_invoker = true) AS
 SELECT 
     p.phone AS mobile_number,
     p.full_name AS traveler_name,
@@ -495,37 +496,131 @@ CREATE POLICY "Users can delete trips"
     TO authenticated
     USING (user_id = auth.uid());
 
+-- Trip Collaborators Policies
+DROP POLICY IF EXISTS "Trip collaborators readable by trip members" ON public.trip_collaborators;
+CREATE POLICY "Trip collaborators readable by trip members"
+    ON public.trip_collaborators FOR SELECT
+    TO authenticated
+    USING (public.is_trip_member(trip_id, auth.uid()));
+
+DROP POLICY IF EXISTS "Trip collaborators managed by trip owner" ON public.trip_collaborators;
+CREATE POLICY "Trip collaborators managed by trip owner"
+    ON public.trip_collaborators FOR ALL
+    TO authenticated
+    USING (
+        EXISTS (SELECT 1 FROM public.trips WHERE id = trip_id AND user_id = auth.uid())
+    )
+    WITH CHECK (
+        EXISTS (SELECT 1 FROM public.trips WHERE id = trip_id AND user_id = auth.uid())
+    );
+
 -- Trip Days Policies
 DROP POLICY IF EXISTS "Trip days accessible by trip members" ON public.trip_days;
-CREATE POLICY "Trip days accessible by trip members"
-    ON public.trip_days FOR ALL
+DROP POLICY IF EXISTS "Trip days readable by trip members" ON public.trip_days;
+CREATE POLICY "Trip days readable by trip members"
+    ON public.trip_days FOR SELECT
     TO authenticated
-    USING (public.is_trip_member(trip_id, auth.uid()))
-    WITH CHECK (public.is_trip_member(trip_id, auth.uid()));
+    USING (public.is_trip_member(trip_id, auth.uid()));
+
+DROP POLICY IF EXISTS "Trip days editable by trip editors" ON public.trip_days;
+CREATE POLICY "Trip days editable by trip editors"
+    ON public.trip_days FOR INSERT
+    TO authenticated
+    WITH CHECK (public.is_trip_editor(trip_id, auth.uid()));
+
+DROP POLICY IF EXISTS "Trip days updatable by trip editors" ON public.trip_days;
+CREATE POLICY "Trip days updatable by trip editors"
+    ON public.trip_days FOR UPDATE
+    TO authenticated
+    USING (public.is_trip_editor(trip_id, auth.uid()))
+    WITH CHECK (public.is_trip_editor(trip_id, auth.uid()));
+
+DROP POLICY IF EXISTS "Trip days deletable by trip editors" ON public.trip_days;
+CREATE POLICY "Trip days deletable by trip editors"
+    ON public.trip_days FOR DELETE
+    TO authenticated
+    USING (public.is_trip_editor(trip_id, auth.uid()));
 
 -- Activities Policies
 DROP POLICY IF EXISTS "Activities accessible by trip members" ON public.activities;
-CREATE POLICY "Activities accessible by trip members"
-    ON public.activities FOR ALL
+DROP POLICY IF EXISTS "Activities readable by trip members" ON public.activities;
+CREATE POLICY "Activities readable by trip members"
+    ON public.activities FOR SELECT
     TO authenticated
-    USING (public.is_trip_member(trip_id, auth.uid()))
-    WITH CHECK (public.is_trip_member(trip_id, auth.uid()));
+    USING (public.is_trip_member(trip_id, auth.uid()));
+
+DROP POLICY IF EXISTS "Activities insertable by trip editors" ON public.activities;
+CREATE POLICY "Activities insertable by trip editors"
+    ON public.activities FOR INSERT
+    TO authenticated
+    WITH CHECK (public.is_trip_editor(trip_id, auth.uid()));
+
+DROP POLICY IF EXISTS "Activities updatable by trip editors" ON public.activities;
+CREATE POLICY "Activities updatable by trip editors"
+    ON public.activities FOR UPDATE
+    TO authenticated
+    USING (public.is_trip_editor(trip_id, auth.uid()))
+    WITH CHECK (public.is_trip_editor(trip_id, auth.uid()));
+
+DROP POLICY IF EXISTS "Activities deletable by trip editors" ON public.activities;
+CREATE POLICY "Activities deletable by trip editors"
+    ON public.activities FOR DELETE
+    TO authenticated
+    USING (public.is_trip_editor(trip_id, auth.uid()));
 
 -- Accommodations Policies
 DROP POLICY IF EXISTS "Accommodations accessible by trip members" ON public.accommodations;
-CREATE POLICY "Accommodations accessible by trip members"
-    ON public.accommodations FOR ALL
+DROP POLICY IF EXISTS "Accommodations readable by trip members" ON public.accommodations;
+CREATE POLICY "Accommodations readable by trip members"
+    ON public.accommodations FOR SELECT
     TO authenticated
-    USING (public.is_trip_member(trip_id, auth.uid()))
-    WITH CHECK (public.is_trip_member(trip_id, auth.uid()));
+    USING (public.is_trip_member(trip_id, auth.uid()));
+
+DROP POLICY IF EXISTS "Accommodations insertable by trip editors" ON public.accommodations;
+CREATE POLICY "Accommodations insertable by trip editors"
+    ON public.accommodations FOR INSERT
+    TO authenticated
+    WITH CHECK (public.is_trip_editor(trip_id, auth.uid()));
+
+DROP POLICY IF EXISTS "Accommodations updatable by trip editors" ON public.accommodations;
+CREATE POLICY "Accommodations updatable by trip editors"
+    ON public.accommodations FOR UPDATE
+    TO authenticated
+    USING (public.is_trip_editor(trip_id, auth.uid()))
+    WITH CHECK (public.is_trip_editor(trip_id, auth.uid()));
+
+DROP POLICY IF EXISTS "Accommodations deletable by trip editors" ON public.accommodations;
+CREATE POLICY "Accommodations deletable by trip editors"
+    ON public.accommodations FOR DELETE
+    TO authenticated
+    USING (public.is_trip_editor(trip_id, auth.uid()));
 
 -- Trip Expenses Policies
 DROP POLICY IF EXISTS "Trip expenses accessible by trip members" ON public.trip_expenses;
-CREATE POLICY "Trip expenses accessible by trip members"
-    ON public.trip_expenses FOR ALL
+DROP POLICY IF EXISTS "Trip expenses readable by trip members" ON public.trip_expenses;
+CREATE POLICY "Trip expenses readable by trip members"
+    ON public.trip_expenses FOR SELECT
     TO authenticated
-    USING (public.is_trip_member(trip_id, auth.uid()))
-    WITH CHECK (public.is_trip_member(trip_id, auth.uid()));
+    USING (public.is_trip_member(trip_id, auth.uid()));
+
+DROP POLICY IF EXISTS "Trip expenses insertable by trip editors" ON public.trip_expenses;
+CREATE POLICY "Trip expenses insertable by trip editors"
+    ON public.trip_expenses FOR INSERT
+    TO authenticated
+    WITH CHECK (public.is_trip_editor(trip_id, auth.uid()));
+
+DROP POLICY IF EXISTS "Trip expenses updatable by trip editors" ON public.trip_expenses;
+CREATE POLICY "Trip expenses updatable by trip editors"
+    ON public.trip_expenses FOR UPDATE
+    TO authenticated
+    USING (public.is_trip_editor(trip_id, auth.uid()))
+    WITH CHECK (public.is_trip_editor(trip_id, auth.uid()));
+
+DROP POLICY IF EXISTS "Trip expenses deletable by trip editors" ON public.trip_expenses;
+CREATE POLICY "Trip expenses deletable by trip editors"
+    ON public.trip_expenses FOR DELETE
+    TO authenticated
+    USING (public.is_trip_editor(trip_id, auth.uid()));
 
 -- Saved Places Policies
 DROP POLICY IF EXISTS "Saved places accessible by owner" ON public.saved_places;

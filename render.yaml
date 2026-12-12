@@ -16,7 +16,7 @@ services:
       - key: PORT
         value: 10000
       - key: CORS_ORIGIN
-        value: '*'
+        sync: false
       - key: AI_PROVIDER
         value: auto
       - key: GEMINI_MODEL

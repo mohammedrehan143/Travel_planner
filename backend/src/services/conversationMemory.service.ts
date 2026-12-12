@@ -39,8 +39,17 @@ export interface ConversationSession {
   summary?: string;
 }
 
-// In-memory store guaranteeing persistent state across requests, local dev, and testing
+// In-memory store guaranteeing persistent state across requests, local dev, and testing (bounded to prevent OOM)
+const MAX_MEMORY_SESSIONS = 500;
 const memorySessions = new Map<string, ConversationSession>();
+
+function setBoundedSession(id: string, session: ConversationSession): void {
+  if (memorySessions.size >= MAX_MEMORY_SESSIONS && !memorySessions.has(id)) {
+    const oldestKey = memorySessions.keys().next().value;
+    if (oldestKey) memorySessions.delete(oldestKey);
+  }
+  memorySessions.set(id, session);
+}
 
 export class ConversationMemoryService {
   /**
@@ -85,7 +94,7 @@ export class ConversationMemoryService {
         tripMemory: {},
       };
       this.inferTripMemoryFromMessages(inMemorySession);
-      memorySessions.set(validId, inMemorySession);
+      setBoundedSession(validId, inMemorySession);
       return inMemorySession;
     }
 
@@ -127,7 +136,7 @@ export class ConversationMemoryService {
           })),
         };
 
-        memorySessions.set(validId, session);
+        setBoundedSession(validId, session);
         return session;
       }
     } catch (e) {
@@ -145,7 +154,7 @@ export class ConversationMemoryService {
       tripMemory: {},
     };
 
-    memorySessions.set(validId, newSession);
+    setBoundedSession(validId, newSession);
     return newSession;
   }
 
@@ -248,7 +257,7 @@ export class ConversationMemoryService {
           })),
         };
 
-        memorySessions.set(conversationId, session);
+        setBoundedSession(conversationId, session);
         return session;
       }
     } catch (e) {

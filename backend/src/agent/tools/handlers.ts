@@ -850,11 +850,62 @@ export class ToolHandlers {
   /**
    * Tool 9: update_trip
    */
-  static async updateTrip(params: { tripId: string; updates: Record<string, any> }) {
+  static async updateTrip(params: { tripId: string; userId?: string; updates: Record<string, any> }) {
     try {
+      const isValidUUID = (str?: string) =>
+        Boolean(str && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(str));
+
+      if (!params.userId || !isValidUUID(params.userId)) {
+        return { success: false, error: 'Unauthorized: Valid userId is required to update a trip.' };
+      }
+
       const supabase = getAdminSupabase();
+
+      // Verify ownership before updating via admin client
+      const { data: existingTrip, error: fetchErr } = await (supabase.from('trips') as any)
+        .select('id, user_id')
+        .eq('id', params.tripId)
+        .maybeSingle();
+
+      if (fetchErr || !existingTrip) {
+        return { success: false, error: 'Trip not found.' };
+      }
+
+      if (existingTrip.user_id !== params.userId) {
+        const { data: collab } = await (supabase.from('trip_collaborators') as any)
+          .select('role')
+          .eq('trip_id', params.tripId)
+          .eq('user_id', params.userId)
+          .maybeSingle();
+        if (!collab || !['owner', 'editor'].includes(collab.role)) {
+          return { success: false, error: 'Forbidden: You do not have permission to update this trip.' };
+        }
+      }
+
+      // Allowlist updatable fields to prevent mass-assignment of user_id / id
+      const allowedKeys = new Set([
+        'title',
+        'description',
+        'total_budget',
+        'currency',
+        'status',
+        'cover_image_url',
+        'interests',
+        'travel_style'
+      ]);
+      const safeUpdates: Record<string, any> = {};
+      for (const [k, v] of Object.entries(params.updates || {})) {
+        if (allowedKeys.has(k)) {
+          safeUpdates[k] = v;
+        }
+      }
+
+      if (Object.keys(safeUpdates).length === 0) {
+        return { success: false, error: 'No valid updatable fields provided.' };
+      }
+
       const { data, error } = await (supabase.from('trips') as any)
-        .update(params.updates)
+        .update(safeUpdates)
         .eq('id', params.tripId)
         .select()
         .single();

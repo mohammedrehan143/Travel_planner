@@ -8,6 +8,23 @@ import { processAgentChat, generateChatReply, isSimpleCourtesy } from '../agent/
 import { detectCurrencyForDestination, getDefaultBudgetForCurrency } from '../integrations/currency.adapter.js';
 import { ConversationMemoryService } from '../services/conversationMemory.service.js';
 
+// Per-user planning quota window for chat-triggered trip generation (30 runs / 15 min)
+const CHAT_PLAN_WINDOW_MS = 15 * 60 * 1000;
+const CHAT_PLAN_MAX = 30;
+const chatPlanTimestamps = new Map<string, number[]>();
+
+function isChatPlanQuotaExceeded(userId: string): boolean {
+  const now = Date.now();
+  const recent = (chatPlanTimestamps.get(userId) || []).filter(ts => now - ts < CHAT_PLAN_WINDOW_MS);
+  if (recent.length >= CHAT_PLAN_MAX) {
+    chatPlanTimestamps.set(userId, recent);
+    return true;
+  }
+  recent.push(now);
+  chatPlanTimestamps.set(userId, recent);
+  return false;
+}
+
 export class AgentController {
   /** POST /api/agent/chat — conversational endpoint usable with local or saved trips. */
   static async chat(req: AuthenticatedRequest, res: Response): Promise<void> {
@@ -18,7 +35,11 @@ export class AgentController {
         conversationId?: string;
         recentMessages?: Array<{ role: 'user' | 'assistant'; content: string }>;
       };
-      const userId = req.user?.id || '00000000-0000-0000-0000-000000000001';
+      const userId = req.user?.id;
+      if (!userId) {
+        res.status(401).json({ error: 'Unauthorized', message: 'Authentication required.' });
+        return;
+      }
 
       if (!message || typeof message !== 'string') {
         res.status(400).json({ error: 'Bad Request', message: 'Message string is required.' });
@@ -61,6 +82,13 @@ export class AgentController {
 
       // If user requested to plan a new trip or outing
       if (chatResult.action === 'plan_new_trip' && chatResult.tripParams?.destination) {
+        if (process.env.NODE_ENV !== 'test' && isChatPlanQuotaExceeded(userId)) {
+          res.status(429).json({
+            error: 'Too Many Requests',
+            message: 'You have initiated too many trip planning requests. Please wait a few minutes before trying again.'
+          });
+          return;
+        }
         const dest = chatResult.tripParams.destination.trim();
         const durationDays = Math.max(1, Math.min(30, Number(chatResult.tripParams.durationDays) || 1));
         const origin = chatResult.tripParams.origin || (mergedContext?.origin as string) || dest;
@@ -165,7 +193,7 @@ export class AgentController {
       const isRateLimit = err?.message?.includes('429') || err?.status === 429;
       const friendlyMessage = isRateLimit
         ? 'The AI assistant is experiencing high request volume on the free tier. Please wait a moment and try again.'
-        : (err.message || 'The AI assistant is temporarily unavailable. Please try again.');
+        : 'The AI assistant is temporarily unavailable. Please try again.';
       res.status(200).json({ status: 'success', action: 'chat', message: friendlyMessage });
     }
   }
@@ -173,7 +201,11 @@ export class AgentController {
   /** GET /api/agent/conversations — list user's conversation sessions */
   static async listConversations(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const userId = req.user?.id || '00000000-0000-0000-0000-000000000001';
+      const userId = req.user?.id;
+      if (!userId) {
+        res.status(401).json({ error: 'Unauthorized', message: 'Authentication required.' });
+        return;
+      }
       const conversations = await ConversationMemoryService.listUserSessions(userId);
       res.status(200).json({ status: 'success', conversations });
     } catch (err: any) {
@@ -185,7 +217,11 @@ export class AgentController {
   static async getConversationById(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const { id } = req.params;
-      const userId = req.user?.id || '00000000-0000-0000-0000-000000000001';
+      const userId = req.user?.id;
+      if (!userId) {
+        res.status(401).json({ error: 'Unauthorized', message: 'Authentication required.' });
+        return;
+      }
       const session = await ConversationMemoryService.getSession(String(id), userId);
       if (!session) {
         res.status(404).json({ error: 'Not Found', message: `Conversation ${id} not found.` });
@@ -200,7 +236,11 @@ export class AgentController {
   /** POST /api/agent/conversations — create a fresh new conversation thread */
   static async createConversation(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const userId = req.user?.id || '00000000-0000-0000-0000-000000000001';
+      const userId = req.user?.id;
+      if (!userId) {
+        res.status(401).json({ error: 'Unauthorized', message: 'Authentication required.' });
+        return;
+      }
       const session = await ConversationMemoryService.getOrCreateSession(undefined, userId);
       res.status(201).json({ status: 'success', conversation: session });
     } catch (err: any) {
@@ -214,7 +254,11 @@ export class AgentController {
    */
   static async planTrip(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const userId = req.user?.id || '00000000-0000-0000-0000-000000000001';
+      const userId = req.user?.id;
+      if (!userId) {
+        res.status(401).json({ error: 'Unauthorized', message: 'Authentication required.' });
+        return;
+      }
       const body = req.body as PlanTripRequest & { asyncExecution?: boolean };
       body.userId = userId;
 
@@ -259,7 +303,8 @@ export class AgentController {
   static async getRunStatus(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const runId = String(req.params.id);
-      const run = await AgentRunService.getRun(runId);
+      const userId = req.user?.id;
+      const run = await AgentRunService.getRun(runId, userId);
 
       if (!run) {
         res.status(404).json({
@@ -295,12 +340,24 @@ export class AgentController {
   static async modifyTrip(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const tripId = String(req.params.id);
-      const userId = req.user?.id || '00000000-0000-0000-0000-000000000001';
+      const userId = req.user?.id;
+      if (!userId) {
+        res.status(401).json({ error: 'Unauthorized', message: 'Authentication required.' });
+        return;
+      }
       const { instructions, targetDay } = req.body;
 
-      const trip = await TripService.getTripById(tripId, userId);
+      const trip = await TripService.getTripById(tripId, userId, req.user?.accessToken);
       if (!trip) {
         res.status(404).json({ error: 'Trip Not Found', message: `Trip ${tripId} not found.` });
+        return;
+      }
+      const isOwnerOrEditor =
+        trip.user_id === userId ||
+        (trip.collaborators || []).some((c: any) => c.userId === userId && c.role === 'editor');
+      if (!isOwnerOrEditor) {
+        console.warn(`[Security][Authz] Forbidden modifyTrip attempt: user=${userId} trip=${tripId}`);
+        res.status(403).json({ error: 'Forbidden', message: 'You do not have permission to modify this trip.' });
         return;
       }
 
@@ -388,13 +445,25 @@ export class AgentController {
       const dayNumber = req.body.dayNumber
         ? parseInt(String(req.body.dayNumber), 10)
         : parseInt(String(req.params.dayNumber || '1'), 10);
-      const userId = req.user?.id || '00000000-0000-0000-0000-000000000001';
+      const userId = req.user?.id;
+      if (!userId) {
+        res.status(401).json({ error: 'Unauthorized', message: 'Authentication required.' });
+        return;
+      }
       const customPacing = req.body.customPacing;
       const specificInterests = req.body.specificInterests || (req.body.focus ? [req.body.focus] : undefined);
 
-      const trip = await TripService.getTripById(tripId, userId);
+      const trip = await TripService.getTripById(tripId, userId, req.user?.accessToken);
       if (!trip) {
         res.status(404).json({ error: 'Trip Not Found', message: `Trip ${tripId} not found.` });
+        return;
+      }
+      const isOwnerOrEditor =
+        trip.user_id === userId ||
+        (trip.collaborators || []).some((c: any) => c.userId === userId && c.role === 'editor');
+      if (!isOwnerOrEditor) {
+        console.warn(`[Security][Authz] Forbidden regenerateDay attempt: user=${userId} trip=${tripId}`);
+        res.status(403).json({ error: 'Forbidden', message: 'You do not have permission to modify this trip.' });
         return;
       }
 
@@ -446,9 +515,13 @@ export class AgentController {
   static async validateTrip(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const tripId = String(req.params.id);
-      const userId = req.user?.id || '00000000-0000-0000-0000-000000000001';
+      const userId = req.user?.id;
+      if (!userId) {
+        res.status(401).json({ error: 'Unauthorized', message: 'Authentication required.' });
+        return;
+      }
 
-      const trip = await TripService.getTripById(tripId, userId);
+      const trip = await TripService.getTripById(tripId, userId, req.user?.accessToken);
       if (!trip) {
         res.status(404).json({ error: 'Trip Not Found', message: `Trip ${tripId} not found.` });
         return;

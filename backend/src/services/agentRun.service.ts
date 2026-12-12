@@ -16,8 +16,17 @@ interface MemoryAgentRun {
   completed_at: string | null;
 }
 
-// In-memory registry to support local offline testing and fast polling
+// In-memory registry to support local offline testing and fast polling (bounded to prevent OOM)
+const MAX_MEMORY_RUNS = 500;
 const memoryRuns = new Map<string, MemoryAgentRun>();
+
+function setBoundedRun(runId: string, run: MemoryAgentRun): void {
+  if (memoryRuns.size >= MAX_MEMORY_RUNS && !memoryRuns.has(runId)) {
+    const oldestKey = memoryRuns.keys().next().value;
+    if (oldestKey) memoryRuns.delete(oldestKey);
+  }
+  memoryRuns.set(runId, run);
+}
 
 export class AgentRunService {
   /**
@@ -46,7 +55,7 @@ export class AgentRunService {
       completed_at: null
     };
 
-    memoryRuns.set(runId, newRun);
+    setBoundedRun(runId, newRun);
 
     try {
       const supabase = getAdminSupabase();
@@ -160,18 +169,27 @@ export class AgentRunService {
   /**
    * Retrieve current run status and logs
    */
-  static async getRun(runId: string): Promise<MemoryAgentRun | null> {
+  static async getRun(runId: string, userId?: string): Promise<MemoryAgentRun | null> {
     if (memoryRuns.has(runId)) {
-      return memoryRuns.get(runId)!;
+      const mem = memoryRuns.get(runId)!;
+      if (userId && mem.user_id !== userId) {
+        return null;
+      }
+      return mem;
     }
 
     try {
       const supabase = getAdminSupabase();
-      const { data, error } = await supabase
+      let query = supabase
         .from('agent_runs')
         .select('*')
-        .eq('id', runId)
-        .single();
+        .eq('id', runId);
+
+      if (userId) {
+        query = query.eq('user_id', userId);
+      }
+
+      const { data, error } = await query.single();
 
       if (data && !error) {
         return data as any;

@@ -1,5 +1,11 @@
-import { getAdminSupabase } from '../db/supabase.js';
+import { getAdminSupabase, getUserSupabase } from '../db/supabase.js';
 import { FullTripDetails } from '../types/trip.types.js';
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function getDbClient(accessToken?: string) {
+  return accessToken ? getUserSupabase(accessToken) : getAdminSupabase();
+}
 
 // In-memory fallback mock database for testing and instant frontend prototyping
 const mockTrips = new Map<string, any>([
@@ -109,7 +115,11 @@ export class TripService {
   /**
    * List all trips accessible to a user (owned or collaborated)
    */
-  static async listTrips(userId: string): Promise<any[]> {
+  static async listTrips(userId: string, accessToken?: string): Promise<any[]> {
+    if (!UUID_REGEX.test(userId)) {
+      throw new Error('Invalid user identifier.');
+    }
+
     if (process.env.NODE_ENV === 'test') {
       return Array.from(mockTrips.values()).filter(
         t => t.user_id === userId || t.collaborators?.some((c: any) => c.userId === userId)
@@ -117,11 +127,11 @@ export class TripService {
     }
 
     try {
-      const supabase = getAdminSupabase();
+      const supabase = getDbClient(accessToken);
       const { data, error } = await supabase
         .from('trips')
         .select('*')
-        .or(`user_id.eq.${userId}`)
+        .eq('user_id', userId)
         .order('created_at', { ascending: false });
 
       if (!error && Array.isArray(data)) {
@@ -131,22 +141,28 @@ export class TripService {
       // In-memory fallback
     }
 
-    // Return in-memory trips matching user
-    return Array.from(mockTrips.values()).filter(
-      t => t.user_id === userId || t.collaborators?.some((c: any) => c.userId === userId)
-    );
+    if (process.env.NODE_ENV === 'test') {
+      return Array.from(mockTrips.values()).filter(
+        t => t.user_id === userId || t.collaborators?.some((c: any) => c.userId === userId)
+      );
+    }
+
+    return [];
   }
 
   /**
    * Get full trip details by ID including days, activities, accommodation, expenses
    */
-  static async getTripById(tripId: string, userId: string): Promise<FullTripDetails | null> {
+  static async getTripById(tripId: string, userId: string, accessToken?: string): Promise<FullTripDetails | null> {
     if (process.env.NODE_ENV === 'test') {
-      return mockTrips.get(tripId) || null;
+      const mock = mockTrips.get(tripId);
+      if (!mock) return null;
+      const isMember = mock.user_id === userId || mock.collaborators?.some((c: any) => c.userId === userId);
+      return isMember ? mock : null;
     }
 
     try {
-      const supabase = getAdminSupabase();
+      const supabase = getDbClient(accessToken);
       const { data: trip, error: tripError } = await supabase
         .from('trips')
         .select('*')
@@ -160,6 +176,15 @@ export class TripService {
           supabase.from('trip_expenses').select('*').eq('trip_id', tripId),
           supabase.from('trip_collaborators').select('*').eq('trip_id', tripId)
         ]);
+
+        const collaborators = (collabRes.data || []) as any[];
+        const isOwnerOrCollaborator =
+          (trip as any).user_id === userId ||
+          collaborators.some(c => c.user_id === userId);
+
+        if (!isOwnerOrCollaborator) {
+          return null;
+        }
 
         const days: any[] = daysRes.data || [];
         const dayIds = days.map(d => d.id);
@@ -196,9 +221,9 @@ export class TripService {
       // In-memory fallback
     }
 
-    if (mockTrips.has(tripId)) {
+    if (process.env.NODE_ENV === 'test' && mockTrips.has(tripId)) {
       const mock = mockTrips.get(tripId)!;
-      if (mock.user_id === userId || mock.collaborators?.some((c: any) => c.userId === userId) || userId === '00000000-0000-0000-0000-000000000001') {
+      if (mock.user_id === userId || mock.collaborators?.some((c: any) => c.userId === userId)) {
         return mock;
       }
       return null;
@@ -210,26 +235,46 @@ export class TripService {
   /**
    * Update trip record
    */
-  static async updateTrip(tripId: string, updates: any, userId: string): Promise<any> {
-    try {
-      const supabase = getAdminSupabase();
-      const { data, error } = await (supabase.from('trips') as any)
-        .update(updates)
-        .eq('id', tripId)
-        .select()
-        .single();
+  static async updateTrip(tripId: string, updates: any, userId: string, accessToken?: string): Promise<any> {
+    // Strip immutable ownership fields
+    const { user_id: _uid, id: _id, ...safeUpdates } = updates || {};
 
-      if (data && !error) {
-        return data;
+    try {
+      const existing = await this.getTripById(tripId, userId, accessToken);
+      if (existing) {
+        const isOwner = existing.user_id === userId;
+        const isEditor = existing.collaborators?.some((c: any) => c.userId === userId && c.role === 'editor');
+        if (!isOwner && !isEditor) {
+          throw new Error('Forbidden: You do not have permission to update this trip.');
+        }
+
+        const supabase = getDbClient(accessToken);
+        const { data, error } = await (supabase.from('trips') as any)
+          .update(safeUpdates)
+          .eq('id', tripId)
+          .select()
+          .single();
+
+        if (data && !error) {
+          return data;
+        }
       }
-    } catch {
+    } catch (err: any) {
+      if (err?.message?.startsWith('Forbidden')) throw err;
       // In-memory fallback
     }
 
-    const trip = mockTrips.get(tripId);
-    if (trip) {
-      Object.assign(trip, updates);
-      return trip;
+    if (process.env.NODE_ENV === 'test') {
+      const trip = mockTrips.get(tripId);
+      if (trip) {
+        const isOwner = trip.user_id === userId;
+        const isEditor = trip.collaborators?.some((c: any) => c.userId === userId && c.role === 'editor');
+        if (!isOwner && !isEditor) {
+          throw new Error('Forbidden: You do not have permission to update this trip.');
+        }
+        Object.assign(trip, safeUpdates);
+        return trip;
+      }
     }
 
     throw new Error(`Trip with id ${tripId} not found.`);
@@ -238,15 +283,24 @@ export class TripService {
   /**
    * Delete trip record
    */
-  static async deleteTrip(tripId: string, userId: string): Promise<boolean> {
+  static async deleteTrip(tripId: string, userId: string, accessToken?: string): Promise<boolean> {
+    const trip = mockTrips.get(tripId);
+    if (trip && trip.user_id !== userId) {
+      throw new Error('Forbidden: Only the trip owner can delete this trip.');
+    }
+
     try {
-      const supabase = getAdminSupabase();
-      await supabase.from('trips').delete().eq('id', tripId);
-    } catch {
+      const supabase = getDbClient(accessToken);
+      const { error } = await supabase.from('trips').delete().eq('id', tripId).eq('user_id', userId);
+      if (error) {
+        throw new Error(error.message);
+      }
+    } catch (err: any) {
+      if (err?.message?.startsWith('Forbidden')) throw err;
       // Fallback
     }
 
-    if (mockTrips.has(tripId)) {
+    if (trip && trip.user_id === userId) {
       mockTrips.delete(tripId);
       return true;
     }
@@ -257,18 +311,44 @@ export class TripService {
   /**
    * Add a collaborator to a trip
    */
-  static async addCollaborator(tripId: string, email: string, role = 'viewer'): Promise<any> {
+  static async addCollaborator(tripId: string, email: string, role = 'viewer', userId?: string, accessToken?: string): Promise<any> {
+    if (userId) {
+      const existing = await this.getTripById(tripId, userId, accessToken);
+      if (!existing || existing.user_id !== userId) {
+        throw new Error('Forbidden: Only the trip owner can add collaborators.');
+      }
+    }
+
+    let resolvedUserId: string | null = process.env.NODE_ENV === 'test'
+      ? '00000000-0000-0000-0000-000000000002'
+      : null;
+
+    if (process.env.NODE_ENV !== 'test') {
+      try {
+        const supabase = getDbClient(accessToken);
+        const { data: invitedProfile } = await (supabase.from('profiles') as any)
+          .select('id')
+          .eq('email', email.trim().toLowerCase())
+          .maybeSingle();
+        if (invitedProfile?.id) {
+          resolvedUserId = invitedProfile.id;
+        }
+      } catch {
+        // Leave resolvedUserId null for pending email invite
+      }
+    }
+
     const collaborator = {
       id: crypto.randomUUID(),
       trip_id: tripId,
-      user_id: '00000000-0000-0000-0000-000000000002',
+      user_id: resolvedUserId,
       role,
-      invited_email: email,
+      invited_email: email.trim().toLowerCase(),
       created_at: new Date().toISOString()
     };
 
     try {
-      const supabase = getAdminSupabase();
+      const supabase = getDbClient(accessToken);
       await (supabase.from('trip_collaborators') as any).insert(collaborator);
     } catch {
       // Fallback

@@ -18,48 +18,39 @@ export class AuthController {
       const cleanEmail = email.trim().toLowerCase();
       const admin = getAdminSupabase();
 
-      // Check if user already exists
-      const { data: userList } = await admin.auth.admin.listUsers();
-      const existingUser = userList?.users?.find(u => u.email?.toLowerCase() === cleanEmail);
+      // Check if profile already exists to prevent account takeover via password overwrite
+      const { data: existingProfile } = await (admin.from('profiles') as any)
+        .select('id')
+        .eq('email', cleanEmail)
+        .maybeSingle();
 
-      let userId: string;
-
-      if (existingUser) {
-        userId = existingUser.id;
-        // Auto-confirm existing unconfirmed user and update password
-        const { error: updateErr } = await admin.auth.admin.updateUserById(userId, {
-          password,
-          email_confirm: true,
-          user_metadata: {
-            full_name: fullName || existingUser.user_metadata?.full_name || 'Traveler',
-            phone: phone || existingUser.user_metadata?.phone || null,
-            terms_accepted: termsAccepted ?? true
-          }
-        });
-        if (updateErr) {
-          res.status(400).json({ error: updateErr.message });
-          return;
-        }
-      } else {
-        // Create new user with email_confirm: true
-        const { data: newUser, error: createErr } = await admin.auth.admin.createUser({
-          email: cleanEmail,
-          password,
-          email_confirm: true,
-          user_metadata: {
-            full_name: fullName || 'Traveler',
-            phone: phone || null,
-            terms_accepted: termsAccepted ?? true
-          }
-        });
-
-        if (createErr || !newUser?.user) {
-          res.status(400).json({ error: createErr?.message || 'Failed to create user.' });
-          return;
-        }
-
-        userId = newUser.user.id;
+      if (existingProfile) {
+        res.status(409).json({ error: 'An account with this email already exists. Please sign in instead.' });
+        return;
       }
+
+      // Create new user only (never overwrite existing user passwords)
+      const { data: newUser, error: createErr } = await admin.auth.admin.createUser({
+        email: cleanEmail,
+        password,
+        email_confirm: process.env.NODE_ENV !== 'production',
+        user_metadata: {
+          full_name: fullName || 'Traveler',
+          phone: phone || null,
+          terms_accepted: termsAccepted ?? true
+        }
+      });
+
+      if (createErr || !newUser?.user) {
+        const msg = createErr?.message || 'Failed to create user.';
+        const isDuplicate = /already|exists|registered/i.test(msg);
+        res.status(isDuplicate ? 409 : 400).json({
+          error: isDuplicate ? 'An account with this email already exists. Please sign in instead.' : msg
+        });
+        return;
+      }
+
+      const userId = newUser.user.id;
 
       // Upsert profile row into public.profiles
       const nowIso = new Date().toISOString();
@@ -100,7 +91,7 @@ export class AuthController {
       });
     } catch (err: any) {
       console.error('AuthController.register error:', err);
-      res.status(500).json({ error: err.message || 'Internal server error.' });
+      res.status(500).json({ error: 'Internal server error.' });
     }
   }
 
@@ -109,6 +100,13 @@ export class AuthController {
    * Auto-confirms an existing user's email if they were created with email_confirm: false
    */
   static async confirmUser(req: Request, res: Response): Promise<void> {
+    if (process.env.NODE_ENV !== 'development' || process.env.ALLOW_DEV_USER_CONFIRM !== 'true') {
+      res.status(403).json({
+        error: 'Forbidden',
+        message: 'Email confirmation must be completed via the verification link.'
+      });
+      return;
+    }
     try {
       const { email } = req.body;
       if (!email) {
@@ -119,46 +117,36 @@ export class AuthController {
       const cleanEmail = email.trim().toLowerCase();
       const admin = getAdminSupabase();
 
-      const { data: userList } = await admin.auth.admin.listUsers();
-      const user = userList?.users?.find(u => u.email?.toLowerCase() === cleanEmail);
-
-      if (!user) {
+      const { data: prof } = await (admin.from('profiles') as any).select('id').eq('email', cleanEmail).maybeSingle();
+      if (!prof?.id) {
         res.status(404).json({ error: 'User not found.' });
         return;
       }
 
-      // Confirm email
-      await admin.auth.admin.updateUserById(user.id, {
+      // Confirm email for targeted user ID without listing all users
+      await admin.auth.admin.updateUserById(prof.id, {
         email_confirm: true
       });
-
-      // Ensure profile exists
-      const { data: prof } = await (admin.from('profiles') as any).select('id').eq('id', user.id).single();
-      if (!prof) {
-        await (admin.from('profiles') as any).upsert({
-          id: user.id,
-          email: cleanEmail,
-          full_name: user.user_metadata?.full_name || 'Traveler',
-          phone: user.user_metadata?.phone || null,
-          mobile_number: user.user_metadata?.phone || null,
-          preferred_currency: 'INR',
-          terms_accepted: true,
-          terms_accepted_at: new Date().toISOString()
-        });
-      }
 
       res.status(200).json({ success: true, message: 'User confirmed successfully.' });
     } catch (err: any) {
       console.error('AuthController.confirmUser error:', err);
-      res.status(500).json({ error: err.message || 'Failed to confirm user.' });
+      res.status(500).json({ error: 'Failed to confirm user.' });
     }
   }
 
   /**
    * POST /api/auth/lookup-identifier
-   * Looks up the user's email if they provided a phone number to sign in
+   * Disabled in production to prevent unauthenticated phone-to-email PII enumeration.
    */
   static async lookupIdentifier(req: Request, res: Response): Promise<void> {
+    if (process.env.NODE_ENV === 'production') {
+      res.status(403).json({
+        error: 'Forbidden',
+        message: 'Phone identifier lookup is disabled in production. Please sign in with your email.'
+      });
+      return;
+    }
     try {
       const { identifier } = req.body;
       if (!identifier) {
@@ -190,7 +178,8 @@ export class AuthController {
       // Return the identifier as is if not matched
       res.status(200).json({ email: clean });
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      console.error('AuthController.lookupIdentifier error:', err);
+      res.status(500).json({ error: 'Lookup failed.' });
     }
   }
 }

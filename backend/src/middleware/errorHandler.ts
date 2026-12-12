@@ -12,8 +12,11 @@ export function errorHandler(
   console.error(`[Error] ${req.method} ${req.url} - ${err.message}`, err.stack);
 
   res.status(statusCode).json({
-    error: err.name || 'Internal Server Error',
-    message: err.message || 'An unexpected error occurred while processing your request.',
+    error: isProduction && statusCode >= 500 ? 'Internal Server Error' : (err.name || 'Internal Server Error'),
+    message:
+      isProduction && statusCode >= 500
+        ? 'An unexpected error occurred while processing your request.'
+        : (err.message || 'An unexpected error occurred while processing your request.'),
     ...(isProduction ? {} : { stack: err.stack })
   });
 }

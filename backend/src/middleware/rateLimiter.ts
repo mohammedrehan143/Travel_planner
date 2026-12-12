@@ -32,3 +32,25 @@ export const apiRateLimiter = rateLimit({
     message: 'Rate limit exceeded. Please slow down.'
   }
 });
+
+export const authRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 15, // Strict limit for auth endpoints
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    error: 'Too Many Requests',
+    message: 'Too many authentication attempts. Please wait 15 minutes before trying again.'
+  }
+});
+
+export const integrationRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 60, // Limit unauthenticated integration/proxy calls per IP
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    error: 'Too Many Requests',
+    message: 'Integration rate limit exceeded. Please wait before trying again.'
+  }
+});

@@ -13,15 +13,49 @@ import { getActiveProvider, isLLMConfigured } from './agent/llm.client.js';
 export function createApp(): Express {
   const app = express();
 
+  // Trust first reverse proxy hop (Render/Vercel) for accurate rate-limiting IP resolution
+  app.set('trust proxy', 1);
+
+  if (env.NODE_ENV === 'production') {
+    if (
+      env.SUPABASE_URL.includes('localhost') ||
+      env.SUPABASE_SERVICE_ROLE_KEY.includes('mock-service-role-key')
+    ) {
+      throw new Error('Fatal security misconfiguration: production requires real SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.');
+    }
+  }
+
   // Security Middleware
   app.use(helmet());
+
+  const allowedOrigins = env.CORS_ORIGIN.split(',')
+    .map(o => o.trim())
+    .filter(Boolean);
+  const isWildcardCors = allowedOrigins.includes('*');
+
   app.use(
     cors({
-      origin: env.CORS_ORIGIN === '*' ? true : env.CORS_ORIGIN,
+      origin: (origin, callback) => {
+        if (!origin) return callback(null, true);
+        if (isWildcardCors) {
+          if (env.NODE_ENV !== 'production') {
+            return callback(null, true);
+          }
+          // In production, never reflect arbitrary origins with credentials
+          return callback(new Error('CORS origin not allowed in production'));
+        }
+        if (allowedOrigins.includes(origin)) {
+          return callback(null, true);
+        }
+        return callback(new Error('Not allowed by CORS'));
+      },
       credentials: true
     })
   );
-  app.use(express.json({ limit: '25mb' }));
+
+  // Voice STT accepts larger base64 audio payloads; all other routes use 1MB cap
+  app.use('/api/voice', express.json({ limit: '15mb' }));
+  app.use(express.json({ limit: '1mb' }));
 
   // Health Check Endpoints
   const healthHandler = (req: Request, res: Response) => {
@@ -30,10 +64,14 @@ export function createApp(): Express {
       service: 'TripPilot AI Backend',
       version: '1.0.0',
       timestamp: new Date().toISOString(),
-      agentEngine: 'active',
-      aiProvider: getActiveProvider().provider,
-      aiConfigured: isLLMConfigured(),
-      environment: env.NODE_ENV
+      ...(env.NODE_ENV !== 'production'
+        ? {
+            agentEngine: 'active',
+            aiProvider: getActiveProvider().provider,
+            aiConfigured: isLLMConfigured(),
+            environment: env.NODE_ENV
+          }
+        : {})
     });
   };
 

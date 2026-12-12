@@ -122,18 +122,20 @@ export interface TTSResponse {
 async function getAuthHeaders(): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'x-user-id': '00000000-0000-0000-0000-000000000001',
   };
+  if (import.meta.env.DEV) {
+    headers['x-user-id'] = '00000000-0000-0000-0000-000000000001';
+  }
   try {
     const { data } = await supabase.auth.getSession();
     if (data?.session?.access_token) {
       headers['Authorization'] = `Bearer ${data.session.access_token}`;
     }
-    if (data?.session?.user?.id) {
+    if (import.meta.env.DEV && data?.session?.user?.id) {
       headers['x-user-id'] = data.session.user.id;
     }
   } catch (e) {
-    // Session fallback to default test user
+    // Session fallback in dev mode
   }
   return headers;
 }
