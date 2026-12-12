@@ -10,6 +10,43 @@ import { errorHandler } from './middleware/errorHandler.js';
 import { env } from './config/env.js';
 import { getActiveProvider, isLLMConfigured } from './agent/llm.client.js';
 
+function validateProductionSupabaseConfig(): void {
+  if (
+    env.SUPABASE_URL.includes('localhost') ||
+    env.SUPABASE_URL.includes('mock') ||
+    !env.SUPABASE_ANON_KEY ||
+    env.SUPABASE_ANON_KEY.includes('mock-anon-key') ||
+    !env.SUPABASE_SERVICE_ROLE_KEY ||
+    env.SUPABASE_SERVICE_ROLE_KEY.includes('mock-service-role-key')
+  ) {
+    throw new Error(
+      'Fatal security misconfiguration: production requires real SUPABASE_URL, SUPABASE_ANON_KEY, and SUPABASE_SERVICE_ROLE_KEY.'
+    );
+  }
+
+  try {
+    const urlHost = new URL(env.SUPABASE_URL).hostname;
+    const urlRef = urlHost.split('.')[0];
+    const readRef = (jwt: string): string | undefined => {
+      const parts = jwt.split('.');
+      if (parts.length !== 3 || !parts[1]) return undefined;
+      const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+      return typeof payload.ref === 'string' ? payload.ref : undefined;
+    };
+    const anonRef = readRef(env.SUPABASE_ANON_KEY);
+    const serviceRef = readRef(env.SUPABASE_SERVICE_ROLE_KEY);
+    if ((anonRef && anonRef !== urlRef) || (serviceRef && serviceRef !== urlRef)) {
+      console.error(
+        `[AuthConfig] Supabase key project ref mismatch: SUPABASE_URL ref=${urlRef}, anonRef=${anonRef || 'unknown'}, serviceRef=${serviceRef || 'unknown'}`
+      );
+    } else {
+      console.info(`[AuthConfig] Production Supabase configured for host=${urlHost}`);
+    }
+  } catch {
+    // Non-fatal diagnostic parsing failure
+  }
+}
+
 export function createApp(): Express {
   const app = express();
 
@@ -17,12 +54,7 @@ export function createApp(): Express {
   app.set('trust proxy', 1);
 
   if (env.NODE_ENV === 'production') {
-    if (
-      env.SUPABASE_URL.includes('localhost') ||
-      env.SUPABASE_SERVICE_ROLE_KEY.includes('mock-service-role-key')
-    ) {
-      throw new Error('Fatal security misconfiguration: production requires real SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.');
-    }
+    validateProductionSupabaseConfig();
   }
 
   // Security Middleware

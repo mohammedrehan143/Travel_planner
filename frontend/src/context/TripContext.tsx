@@ -191,7 +191,7 @@ function sanitizeActivityForDb(act: Activity, tripId: string, dayId: string, ord
 }
 
 export const TripProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { user, profile } = useAuth();
+  const { user, profile, isDemoMode, isAuthenticated } = useAuth();
   const [trips, setTrips] = useState<Trip[]>([]);
   const [activeTripId, setActiveTripIdState] = useState<string>('');
   const [tripDays, setTripDays] = useState<Record<string, TripDay[]>>({});
@@ -227,7 +227,7 @@ export const TripProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setLoading(true);
 
     // 1. If real Supabase is configured and authenticated user is present
-    if (isSupabaseConfigured && user && user.id && !user.id.startsWith('demo-')) {
+    if (isSupabaseConfigured && isAuthenticated && user && user.id && !user.id.startsWith('demo-')) {
       try {
         let query = supabase.from('trips').select('*').order('created_at', { ascending: false });
         if (profile?.phone) {
@@ -372,7 +372,7 @@ export const TripProvider: React.FC<{ children: React.ReactNode }> = ({ children
    * Syncs existing offline/local trips into Supabase Database under user's ID & Phone
    */
   const syncCurrentTripsToSupabase = async (): Promise<{ success: boolean; count: number; error?: string }> => {
-    if (!isSupabaseConfigured || !user || user.id.startsWith('demo-')) {
+    if (!isSupabaseConfigured || !isAuthenticated || !user || user.id.startsWith('demo-')) {
       return { success: false, count: 0, error: 'Please sign in with a registered account to sync to database.' };
     }
 
@@ -448,7 +448,7 @@ export const TripProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const newActs = response.activities;
 
     // Direct Supabase sync if user is authenticated
-    if (isSupabaseConfigured && user && !user.id.startsWith('demo-')) {
+    if (isSupabaseConfigured && isAuthenticated && user && !user.id.startsWith('demo-') && !isDemoMode) {
       try {
         const tripPayload = sanitizeTripForDb(newTrip, user.id, profile?.phone || profile?.mobile_number || null);
         newTrip.id = tripPayload.id;
@@ -521,7 +521,7 @@ export const TripProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setTrips(updated);
     LocalStore.saveTrips(updated, user?.id);
 
-    if (isSupabaseConfigured && user && !user.id.startsWith('demo-')) {
+    if (isSupabaseConfigured && isAuthenticated && user && !user.id.startsWith('demo-') && !isDemoMode) {
       await supabase.from('trips').update(updates).eq('id', tripId);
     }
   };
@@ -534,7 +534,7 @@ export const TripProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setActiveTripIdState(updated[0].id);
     }
 
-    if (isSupabaseConfigured && user && !user.id.startsWith('demo-')) {
+    if (isSupabaseConfigured && isAuthenticated && user && !user.id.startsWith('demo-') && !isDemoMode) {
       await supabase.from('trips').delete().eq('id', tripId);
     }
   };
@@ -558,7 +558,7 @@ export const TripProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setActivities(updated);
     LocalStore.saveActivities(updated, user?.id);
 
-    if (isSupabaseConfigured && user && activeTrip && !user.id.startsWith('demo-')) {
+    if (isSupabaseConfigured && isAuthenticated && user && activeTrip && !user.id.startsWith('demo-') && !isDemoMode) {
       const actPayload = sanitizeActivityForDb(newAct, activeTrip.id, dayId, updatedDayActs.length - 1);
       await supabase.from('activities').upsert(actPayload);
     }
@@ -583,7 +583,7 @@ export const TripProvider: React.FC<{ children: React.ReactNode }> = ({ children
     LocalStore.saveTripDays(nextDays, user?.id);
     LocalStore.saveActivities(nextActivities, user?.id);
 
-    if (isSupabaseConfigured && user && !user.id.startsWith('demo-')) {
+    if (isSupabaseConfigured && isAuthenticated && user && !user.id.startsWith('demo-') && !isDemoMode) {
       (async () => {
         try {
           const tripPayload = sanitizeTripForDb(trip, user.id, profile?.phone || profile?.mobile_number || null);
@@ -638,7 +638,7 @@ export const TripProvider: React.FC<{ children: React.ReactNode }> = ({ children
     LocalStore.saveTripDays(nextDays, user?.id);
     LocalStore.saveActivities(nextActivities, user?.id);
 
-    if (isSupabaseConfigured && user && !user.id.startsWith('demo-')) {
+    if (isSupabaseConfigured && isAuthenticated && user && !user.id.startsWith('demo-') && !isDemoMode) {
       supabase.from('trips').insert({
         id: trip.id,
         user_id: user.id,
@@ -674,7 +674,7 @@ export const TripProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setActivities(updated);
     LocalStore.saveActivities(updated, user?.id);
 
-    if (isSupabaseConfigured && user && !user.id.startsWith('demo-')) {
+    if (isSupabaseConfigured && isAuthenticated && user && !user.id.startsWith('demo-') && !isDemoMode) {
       await supabase.from('activities').update(updates).eq('id', activityId);
     }
   };
@@ -686,7 +686,7 @@ export const TripProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setActivities(updated);
     LocalStore.saveActivities(updated, user?.id);
 
-    if (isSupabaseConfigured && user && !user.id.startsWith('demo-')) {
+    if (isSupabaseConfigured && isAuthenticated && user && !user.id.startsWith('demo-') && !isDemoMode) {
       await supabase.from('activities').delete().eq('id', activityId);
     }
   };
@@ -700,7 +700,7 @@ export const TripProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setActivities(updated);
     LocalStore.saveActivities(updated, user?.id);
 
-    if (isSupabaseConfigured && user && !user.id.startsWith('demo-')) {
+    if (isSupabaseConfigured && isAuthenticated && user && !user.id.startsWith('demo-') && !isDemoMode) {
       for (const act of reindexed) {
         await supabase.from('activities').update({ order_index: act.order_index }).eq('id', act.id);
       }
@@ -716,7 +716,7 @@ export const TripProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setActivities(updated);
     LocalStore.saveActivities(updated, user?.id);
 
-    if (isSupabaseConfigured && user && !user.id.startsWith('demo-')) {
+    if (isSupabaseConfigured && isAuthenticated && user && !user.id.startsWith('demo-') && !isDemoMode) {
       for (let idx = 0; idx < newActs.length; idx++) {
         const actPayload = sanitizeActivityForDb(newActs[idx], activeTrip.id, dayId, idx);
         await supabase.from('activities').upsert(actPayload);
@@ -736,7 +736,7 @@ export const TripProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setExpenses(updated);
     LocalStore.saveExpenses(updated, user?.id);
 
-    if (isSupabaseConfigured && user && !user.id.startsWith('demo-')) {
+    if (isSupabaseConfigured && isAuthenticated && user && !user.id.startsWith('demo-') && !isDemoMode) {
       await supabase.from('trip_expenses').insert({
         id: newExp.id,
         trip_id: activeTrip.id,
@@ -758,7 +758,7 @@ export const TripProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setExpenses(updated);
     LocalStore.saveExpenses(updated, user?.id);
 
-    if (isSupabaseConfigured && user && !user.id.startsWith('demo-')) {
+    if (isSupabaseConfigured && isAuthenticated && user && !user.id.startsWith('demo-') && !isDemoMode) {
       await supabase.from('trip_expenses').delete().eq('id', expenseId);
     }
   };
@@ -778,7 +778,7 @@ export const TripProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setCollaborators(updated);
     LocalStore.saveCollaborators(updated, user?.id);
 
-    if (isSupabaseConfigured && user && !user.id.startsWith('demo-')) {
+    if (isSupabaseConfigured && isAuthenticated && user && !user.id.startsWith('demo-') && !isDemoMode) {
       await supabase.from('trip_collaborators').insert({
         id: newCollab.id,
         trip_id: activeTrip.id,

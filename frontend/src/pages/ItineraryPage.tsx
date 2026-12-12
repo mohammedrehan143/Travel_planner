@@ -28,9 +28,12 @@ import {
   Check,
   CheckSquare,
   Square,
-  PartyPopper
+  PartyPopper,
+  LogIn,
+  X
 } from 'lucide-react';
 import { useTrips } from '../context/TripContext';
+import { useAuth } from '../context/AuthContext';
 import { ActivityCard } from '../components/itinerary/ActivityCard';
 import { ActivityEditModal } from '../components/itinerary/ActivityEditModal';
 import { ItineraryMap } from '../components/itinerary/ItineraryMap';
@@ -43,13 +46,14 @@ import { CuratedVenuesSection } from '../components/itinerary/CuratedVenuesSecti
 import { TripSubDomainsSection } from '../components/itinerary/TripSubDomainsSection';
 import { BestWishesModal } from '../components/itinerary/BestWishesModal';
 import { Activity, TripDay } from '../types';
-import { TripPilotAPI } from '../lib/api';
+import { TripPilotAPI, AuthenticationRequiredError } from '../lib/api';
 import { formatCurrency, getCurrencySymbol } from '../lib/currency';
 import { getAccurateFlightEstimate } from '../lib/flightPricing';
 
 export const ItineraryPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const { isDemoMode, isAuthenticated } = useAuth();
   const {
     trips,
     tripDays,
@@ -105,6 +109,7 @@ export const ItineraryPage: React.FC = () => {
   const [isRegenerating, setIsRegenerating] = useState(false);
   const [isValidating, setIsValidating] = useState(false);
   const [validationScore, setValidationScore] = useState<number | null>(96);
+  const [actionError, setActionError] = useState<{ message: string; authRequired: boolean } | null>(null);
 
   // Activity Selection & Trip Activation State
   const [selectedActivityIds, setSelectedActivityIds] = useState<Set<string>>(new Set());
@@ -203,19 +208,49 @@ export const ItineraryPage: React.FC = () => {
 
   const handleRegenerateDay = async () => {
     if (!currentDay) return;
+    setActionError(null);
+    if (!isAuthenticated) {
+      setActionError({
+        message: isDemoMode
+          ? 'Demo Mode is local-only. Sign in with a real account to regenerate itinerary days with AI.'
+          : 'Please sign in with your account to regenerate itinerary days.',
+        authRequired: true,
+      });
+      return;
+    }
     setIsRegenerating(true);
     try {
       await regenerateDay(currentDay.id, undefined, currentDay.day_number);
+    } catch (err: any) {
+      setActionError({
+        message: err?.message || 'Could not regenerate this day.',
+        authRequired: err instanceof AuthenticationRequiredError,
+      });
     } finally {
       setIsRegenerating(false);
     }
   };
 
   const handleValidateTrip = async () => {
+    setActionError(null);
+    if (!isAuthenticated) {
+      setActionError({
+        message: isDemoMode
+          ? 'Demo Mode is local-only. Sign in with a real account to run backend trip validation.'
+          : 'Please sign in with your account to validate this trip.',
+        authRequired: true,
+      });
+      return;
+    }
     setIsValidating(true);
     try {
       const res = await TripPilotAPI.validateTrip(trip.id, trip, dayActivities);
       setValidationScore(res.score);
+    } catch (err: any) {
+      setActionError({
+        message: err?.message || 'Could not validate this trip.',
+        authRequired: err instanceof AuthenticationRequiredError,
+      });
     } finally {
       setIsValidating(false);
     }
@@ -398,6 +433,35 @@ export const ItineraryPage: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {actionError && (
+        <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-amber-950 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+            <span className="font-medium">{actionError.message}</span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {actionError.authRequired && (
+              <button
+                type="button"
+                onClick={() => navigate('/auth')}
+                className="px-3.5 py-1.5 rounded-xl bg-[#1E60FF] hover:bg-[#0052FF] text-white font-bold flex items-center gap-1.5 shadow-sm"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span>Sign In</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setActionError(null)}
+              className="p-1 text-amber-700 hover:text-amber-950"
+              aria-label="Dismiss notice"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* SCHEDULE VIEW */}
       {activeTab === 'schedule' && (

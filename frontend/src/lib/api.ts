@@ -1,6 +1,7 @@
 import { Trip, TripDay, Activity, AgentRun, TripCreateWizardInput, VenueTopic, PlacesSearchResponse, CuratedVenueItem, SubDomainHotelOption } from '../types';
-import { supabase } from './supabase';
+import { supabase, isSupabaseConfigured, getSupabaseProjectRef, isConfiguredAnonKey } from './supabase';
 import { getAccurateFlightEstimate } from './flightPricing';
+import { AUTH_EXPIRED_EVENT } from '../context/AuthContext';
 
 const API_URL = (
   import.meta.env.VITE_API_URL ||
@@ -41,6 +42,7 @@ export interface ModifyItineraryResponse {
   regenerated_day?: TripDay;
   conversationId?: string;
   tripMemory?: any;
+  authRequired?: boolean;
 }
 
 export interface ConversationItem {
@@ -119,25 +121,264 @@ export interface TTSResponse {
   provider: string;
 }
 
-async function getAuthHeaders(): Promise<Record<string, string>> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-  if (import.meta.env.DEV) {
-    headers['x-user-id'] = '00000000-0000-0000-0000-000000000001';
+export type AuthFailureCode =
+  | 'DEMO_MODE'
+  | 'NO_SESSION'
+  | 'TOKEN_EXPIRED'
+  | 'INVALID_JWT'
+  | 'PROJECT_MISMATCH'
+  | 'UNAUTHORIZED';
+
+export class AuthenticationRequiredError extends Error {
+  public readonly code: AuthFailureCode;
+
+  constructor(
+    message = 'Please sign in with your account to use this feature.',
+    code: AuthFailureCode = 'UNAUTHORIZED'
+  ) {
+    super(message);
+    this.name = 'AuthenticationRequiredError';
+    this.code = code;
   }
+}
+
+export class NetworkConnectionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'NetworkConnectionError';
+  }
+}
+
+interface SafeJwtClaims {
+  exp?: number;
+  iss?: string;
+  ref?: string;
+  role?: string;
+  hasSub: boolean;
+}
+
+function parseJwtClaimsSafe(token: string): SafeJwtClaims | null {
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[1]) return null;
   try {
-    const { data } = await supabase.auth.getSession();
-    if (data?.session?.access_token) {
-      headers['Authorization'] = `Bearer ${data.session.access_token}`;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const jsonStr =
+      typeof atob === 'function'
+        ? atob(padded)
+        : (globalThis as any).Buffer.from(padded, 'base64').toString('utf8');
+    const payload = JSON.parse(jsonStr);
+    let ref = typeof payload.ref === 'string' ? payload.ref : undefined;
+    const iss = typeof payload.iss === 'string' ? payload.iss : undefined;
+    if (!ref && iss) {
+      try {
+        ref = new URL(iss).hostname.split('.')[0];
+      } catch {
+        // ignore non-URL iss
+      }
     }
-    if (import.meta.env.DEV && data?.session?.user?.id) {
-      headers['x-user-id'] = data.session.user.id;
-    }
-  } catch (e) {
-    // Session fallback in dev mode
+    return {
+      exp: typeof payload.exp === 'number' ? payload.exp : undefined,
+      iss,
+      ref,
+      role: typeof payload.role === 'string' ? payload.role : undefined,
+      hasSub: typeof payload.sub === 'string' && payload.sub.length > 0,
+    };
+  } catch {
+    return null;
   }
-  return headers;
+}
+
+function notifyAuthExpired(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(AUTH_EXPIRED_EVENT));
+  }
+}
+
+function isDemoSessionActive(): boolean {
+  return (
+    !isSupabaseConfigured ||
+    (typeof window !== 'undefined' && localStorage.getItem('trippilot_demo_user') === 'true')
+  );
+}
+
+/**
+ * Centralized authentication header utility for all protected backend API calls.
+ * - Rejects local demo mode (never sends fake tokens or anon keys as Bearer tokens)
+ * - Retrieves the latest Supabase session and refreshes expiring/expired tokens
+ * - Guarantees a valid, non-empty Authorization: Bearer <access_token> header
+ */
+export async function getAuthHeaders(options?: { forceRefresh?: boolean }): Promise<Record<string, string>> {
+  if (isDemoSessionActive()) {
+    console.warn('[Auth] Blocked protected API call while in local demo mode.');
+    throw new AuthenticationRequiredError(
+      'You are currently in Demo Mode. Please sign in with a real account to use AI chat and persistent backend features.',
+      'DEMO_MODE'
+    );
+  }
+
+  let activeSession = null;
+
+  if (options?.forceRefresh) {
+    console.info('[Auth] Forcing Supabase session token refresh...');
+    const { data: refreshed, error: refreshErr } = await supabase.auth.refreshSession();
+    if (refreshErr || !refreshed?.session?.access_token) {
+      console.warn('[Auth] Forced session refresh failed:', refreshErr?.message || 'No session returned');
+      notifyAuthExpired();
+      throw new AuthenticationRequiredError('Your session has expired. Please sign in again.', 'TOKEN_EXPIRED');
+    }
+    activeSession = refreshed.session;
+    console.info('[Auth] Supabase session refreshed successfully.');
+  } else {
+    const { data, error } = await supabase.auth.getSession();
+    if (error) {
+      console.warn('[Auth] Failed to retrieve Supabase session:', error.message);
+      throw new AuthenticationRequiredError('Your session could not be verified. Please sign in again.', 'NO_SESSION');
+    }
+
+    activeSession = data?.session ?? null;
+    if (!activeSession) {
+      console.warn('[Auth] No active Supabase session found for protected API request.');
+      throw new AuthenticationRequiredError(
+        'Please sign in with your account to access AI chat and trip planning services.',
+        'NO_SESSION'
+      );
+    }
+
+    const tokenPreview = activeSession.access_token?.trim() || '';
+    const claims = tokenPreview ? parseJwtClaimsSafe(tokenPreview) : null;
+    const sessionExpiresAtMs = activeSession.expires_at ? activeSession.expires_at * 1000 : null;
+    const claimExpiresAtMs = claims?.exp ? claims.exp * 1000 : null;
+    const effectiveExpiresAtMs =
+      sessionExpiresAtMs !== null && claimExpiresAtMs !== null
+        ? Math.min(sessionExpiresAtMs, claimExpiresAtMs)
+        : (sessionExpiresAtMs ?? claimExpiresAtMs);
+
+    if (effectiveExpiresAtMs !== null && effectiveExpiresAtMs <= Date.now() + 30_000) {
+      console.info('[Auth] Supabase access token expired or expiring soon; attempting refresh...');
+      const { data: refreshed, error: refreshErr } = await supabase.auth.refreshSession();
+      if (refreshErr || !refreshed?.session?.access_token) {
+        console.warn('[Auth] Supabase session refresh failed:', refreshErr?.message || 'No session returned');
+        notifyAuthExpired();
+        throw new AuthenticationRequiredError('Your session has expired. Please sign in again.', 'TOKEN_EXPIRED');
+      }
+      activeSession = refreshed.session;
+      console.info('[Auth] Supabase session refreshed successfully.');
+    }
+  }
+
+  const accessToken = activeSession?.access_token?.trim();
+  if (!accessToken) {
+    console.warn('[Auth] Active Supabase session is missing an access token.');
+    throw new AuthenticationRequiredError('Authentication token is missing. Please sign in again.', 'NO_SESSION');
+  }
+
+  const claims = parseJwtClaimsSafe(accessToken);
+  if (
+    !claims ||
+    isConfiguredAnonKey(accessToken) ||
+    claims.role === 'anon' ||
+    claims.role === 'service_role' ||
+    !claims.hasSub
+  ) {
+    console.warn('[Auth] Refusing to send invalid or non-user JWT as Bearer token.');
+    throw new AuthenticationRequiredError(
+      'Your authentication token is invalid. Please sign in with a valid user account.',
+      'INVALID_JWT'
+    );
+  }
+
+  const configuredRef = getSupabaseProjectRef();
+  if (configuredRef && claims.ref && claims.ref !== configuredRef) {
+    console.warn(
+      `[Auth] Supabase project mismatch detected in cached session (token ref=${claims.ref}, configured ref=${configuredRef}).`
+    );
+    notifyAuthExpired();
+    throw new AuthenticationRequiredError(
+      'Your session belongs to a different Supabase project. Please sign in again.',
+      'PROJECT_MISMATCH'
+    );
+  }
+
+  return {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${accessToken}`,
+  };
+}
+
+/**
+ * Shared protected-endpoint fetch helper.
+ * - Attaches fresh Supabase Bearer token via getAuthHeaders()
+ * - Separates network failures from HTTP 401 authentication errors
+ * - On 401, attempts a single token refresh and retry before failing cleanly
+ */
+async function authenticatedFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const authHeaders = await getAuthHeaders();
+  const method = (init.method || 'GET').toUpperCase();
+  const buildHeaders = (auth: Record<string, string>): Record<string, string> => ({
+    ...(init.headers as Record<string, string> | undefined),
+    ...auth,
+  });
+
+  const performFetch = async (headers: Record<string, string>): Promise<Response> => {
+    try {
+      return await fetch(`${API_URL}${path}`, {
+        ...init,
+        headers: buildHeaders(headers),
+      });
+    } catch (networkErr: any) {
+      console.warn(`[Network] Request ${method} ${path} failed to reach ${API_URL}:`, networkErr?.message || networkErr);
+      throw new NetworkConnectionError(
+        `Could not connect to the TripPilot backend at ${API_URL}. Check that the backend is running and Vercel's API URL is correct.`
+      );
+    }
+  };
+
+  let res = await performFetch(authHeaders);
+
+  if (res.status === 401) {
+    const errJson = await res.clone().json().catch(() => ({}));
+    const backendCode = typeof errJson.code === 'string' ? errJson.code : '';
+    console.warn(
+      `[Auth] ${method} ${path} returned 401 Unauthorized (code=${backendCode || 'unknown'}, reason=${errJson.message || errJson.error || 'none'}).`
+    );
+
+    if (backendCode === 'SUPABASE_PROJECT_MISMATCH') {
+      throw new AuthenticationRequiredError(
+        'Authentication failed (401): frontend and backend Supabase project URLs do not match. Please contact support or verify environment variables.',
+        'PROJECT_MISMATCH'
+      );
+    }
+
+    // Attempt one silent refresh & retry in case of clock skew or just-expired JWT
+    let refreshedHeaders: Record<string, string> | null = null;
+    try {
+      refreshedHeaders = await getAuthHeaders({ forceRefresh: true });
+    } catch (refreshErr) {
+      if (refreshErr instanceof AuthenticationRequiredError) {
+        throw refreshErr;
+      }
+    }
+
+    if (refreshedHeaders && refreshedHeaders.Authorization !== authHeaders.Authorization) {
+      res = await performFetch(refreshedHeaders);
+      if (res.status !== 401) {
+        return res;
+      }
+      const retryErrJson = await res.clone().json().catch(() => ({}));
+      console.warn(
+        `[Auth] Retry after refresh for ${method} ${path} still returned 401 (code=${retryErrJson.code || 'unknown'}). Check that frontend VITE_SUPABASE_URL and backend SUPABASE_URL match.`
+      );
+    }
+
+    notifyAuthExpired();
+    throw new AuthenticationRequiredError(
+      'Authentication failed (401 Unauthorized). Your session may have expired or does not match the backend Supabase project. Please sign in again.',
+      'UNAUTHORIZED'
+    );
+  }
+
+  return res;
 }
 
 export const TripPilotAPI = {
@@ -212,7 +453,6 @@ export const TripPilotAPI = {
     input: PlanGenerationRequest,
     onProgress?: (step: string, percent: number, logMsg: string) => void
   ): Promise<PlanGenerationResponse> {
-    const headers = await getAuthHeaders();
     const payload = {
       origin: input.origin,
       destination: input.destination,
@@ -232,17 +472,10 @@ export const TripPilotAPI = {
 
     if (onProgress) onProgress('interpret_request', 15, `Interpreting trip preferences for ${input.destination}...`);
 
-    let res: Response;
-    try {
-      res = await fetch(`${API_URL}/api/trips/plan`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(payload),
-      });
-    } catch (networkErr: any) {
-      console.warn(`Could not reach backend at ${API_URL}:`, networkErr?.message || networkErr);
-      throw new Error(`Could not connect to the TripPilot backend service at ${API_URL}. Please verify that the backend server is running.`);
-    }
+    const res = await authenticatedFetch('/api/trips/plan', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
 
     if (!res.ok) {
       const errJson = await res.json().catch(() => ({}));
@@ -264,13 +497,12 @@ export const TripPilotAPI = {
    */
   async getAgentRunStatus(runId: string): Promise<AgentRun | null> {
     try {
-      const headers = await getAuthHeaders();
-      const res = await fetch(`${API_URL}/api/agent-runs/${runId}`, {
-        headers,
-      });
+      const res = await authenticatedFetch(`/api/agent-runs/${encodeURIComponent(runId)}`);
       if (res.ok) return await res.json();
     } catch (e) {
-      // offline fallback
+      if (e instanceof AuthenticationRequiredError) {
+        console.warn('[Auth] Skipping agent-run status poll:', e.message);
+      }
     }
     return null;
   },
@@ -279,51 +511,63 @@ export const TripPilotAPI = {
    * Modify itinerary using natural language AI chat with conversational memory
    */
   async modifyItinerary(req: ModifyItineraryRequest): Promise<ModifyItineraryResponse> {
+    const chatContext: Record<string, unknown> = {
+      ...(req.context || { destination: req.trip_id }),
+      ...(req.day_number && !req.context?.targetDayNumber ? { targetDayNumber: req.day_number } : {}),
+      ...(req.trip_id && req.trip_id !== 'new-trip' && !req.context?.tripId ? { tripId: req.trip_id } : {}),
+    };
+
+    let res: Response;
     try {
-      const headers = await getAuthHeaders();
-      const res = await fetch(`${API_URL}/api/agent/chat`, {
+      res = await authenticatedFetch('/api/agent/chat', {
         method: 'POST',
-        headers,
         body: JSON.stringify({
           message: req.user_prompt,
-          context: req.context || { destination: req.trip_id, dayNumber: req.day_number || 1 },
+          context: chatContext,
           conversationId: req.conversationId,
           recentMessages: req.recentMessages,
         }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        let createdTripPlan: PlanGenerationResponse | undefined;
-
-        if (data.createdTrip) {
-          createdTripPlan = mapBackendItineraryToFrontend({
-            itinerary: data.createdTrip,
-            runId: data.runId,
-          });
-        }
-
-        return {
-          message: data.message || 'I have generated recommendations for you.',
-          action: data.action,
-          createdTrip: createdTripPlan,
-          conversationId: data.conversationId,
-          tripMemory: data.tripMemory,
-        };
+    } catch (err: any) {
+      if (err instanceof AuthenticationRequiredError) {
+        return { message: err.message, authRequired: true };
       }
-      const error = await res.json().catch(() => ({}));
-      let message = error.message;
-      if (!message || message.includes('429') || res.status === 429) {
-        message = 'The AI assistant is experiencing high request volume on the free tier. Please wait a moment and try again.';
-      } else if (res.status >= 500) {
-        message = 'TripPilot AI service is momentarily busy. Please try again in a few seconds.';
+      if (err instanceof NetworkConnectionError) {
+        return { message: err.message };
       }
-      return { message };
-    } catch (e) {
-      console.error('TripPilot chat backend request failed:', e);
       return {
-        message: `I couldn't connect to the TripPilot backend at ${API_URL}. Check that the backend is running and Vercel's API URL is correct.`,
+        message: err?.message || `I couldn't connect to the TripPilot backend at ${API_URL}.`,
       };
     }
+
+    if (res.ok) {
+      const data = await res.json();
+      let createdTripPlan: PlanGenerationResponse | undefined;
+
+      if (data.createdTrip) {
+        createdTripPlan = mapBackendItineraryToFrontend({
+          itinerary: data.createdTrip,
+          runId: data.runId,
+        });
+      }
+
+      return {
+        message: data.message || 'I have generated recommendations for you.',
+        action: data.action,
+        createdTrip: createdTripPlan,
+        conversationId: data.conversationId,
+        tripMemory: data.tripMemory,
+      };
+    }
+
+    const error = await res.json().catch(() => ({}));
+    let message = error.message;
+    if (!message || message.includes('429') || res.status === 429) {
+      message = 'The AI assistant is experiencing high request volume on the free tier. Please wait a moment and try again.';
+    } else if (res.status >= 500) {
+      message = 'TripPilot AI service is momentarily busy. Please try again in a few seconds.';
+    }
+    return { message };
   },
 
   /**
@@ -331,14 +575,17 @@ export const TripPilotAPI = {
    */
   async getConversations(): Promise<ConversationItem[]> {
     try {
-      const headers = await getAuthHeaders();
-      const res = await fetch(`${API_URL}/api/agent/conversations`, { headers });
+      const res = await authenticatedFetch('/api/agent/conversations');
       if (res.ok) {
         const data = await res.json();
         return data.conversations || [];
       }
     } catch (e) {
-      console.warn('Failed to load conversations:', e);
+      if (e instanceof AuthenticationRequiredError) {
+        console.info('[Auth] Conversations disabled:', e.message);
+      } else {
+        console.warn('Failed to load conversations:', e);
+      }
     }
     return [];
   },
@@ -348,14 +595,17 @@ export const TripPilotAPI = {
    */
   async getConversation(conversationId: string): Promise<ConversationDetail | null> {
     try {
-      const headers = await getAuthHeaders();
-      const res = await fetch(`${API_URL}/api/agent/conversations/${encodeURIComponent(conversationId)}`, { headers });
+      const res = await authenticatedFetch(`/api/agent/conversations/${encodeURIComponent(conversationId)}`);
       if (res.ok) {
         const data = await res.json();
         return data.conversation || null;
       }
     } catch (e) {
-      console.warn('Failed to retrieve conversation:', e);
+      if (e instanceof AuthenticationRequiredError) {
+        console.info('[Auth] Conversation fetch skipped:', e.message);
+      } else {
+        console.warn('Failed to retrieve conversation:', e);
+      }
     }
     return null;
   },
@@ -365,17 +615,19 @@ export const TripPilotAPI = {
    */
   async createConversation(): Promise<ConversationDetail | null> {
     try {
-      const headers = await getAuthHeaders();
-      const res = await fetch(`${API_URL}/api/agent/conversations`, {
+      const res = await authenticatedFetch('/api/agent/conversations', {
         method: 'POST',
-        headers,
       });
       if (res.ok) {
         const data = await res.json();
         return data.conversation || null;
       }
     } catch (e) {
-      console.warn('Failed to create new conversation:', e);
+      if (e instanceof AuthenticationRequiredError) {
+        console.info('[Auth] Conversation creation skipped:', e.message);
+      } else {
+        console.warn('Failed to create new conversation:', e);
+      }
     }
     return null;
   },
@@ -385,8 +637,9 @@ export const TripPilotAPI = {
    */
   async getVoiceConfig(): Promise<VoiceConfigResponse> {
     try {
-      const headers = await getAuthHeaders();
-      const res = await fetch(`${API_URL}/api/voice/config`, { headers });
+      const res = await fetch(`${API_URL}/api/voice/config`, {
+        headers: { Accept: 'application/json' },
+      });
       if (res.ok) {
         return await res.json();
       }
@@ -420,11 +673,13 @@ export const TripPilotAPI = {
    * Convert speech audio to text via backend STT service
    */
   async speechToText(options: { audioBase64: string; format?: string; language?: string }): Promise<STTResponse> {
-    const headers = await getAuthHeaders();
-    const res = await fetch(`${API_URL}/api/voice/stt`, {
+    const res = await authenticatedFetch('/api/voice/stt', {
       method: 'POST',
-      headers,
-      body: JSON.stringify(options),
+      body: JSON.stringify({
+        audio: options.audioBase64,
+        format: options.format,
+        language: options.language,
+      }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
@@ -437,10 +692,8 @@ export const TripPilotAPI = {
    * Convert AI response text into natural speech audio
    */
   async textToSpeech(options: { text: string; voice?: string; language?: string; speed?: number }): Promise<TTSResponse> {
-    const headers = await getAuthHeaders();
-    const res = await fetch(`${API_URL}/api/voice/tts`, {
+    const res = await authenticatedFetch('/api/voice/tts', {
       method: 'POST',
-      headers,
       body: JSON.stringify(options),
     });
     if (!res.ok) {
@@ -454,68 +707,88 @@ export const TripPilotAPI = {
    * Regenerate activities for a single day
    */
   async regenerateDay(tripId: string, dayId: string, prompt?: string, dayNumber: number = 1): Promise<Activity[]> {
-    try {
-      const headers = await getAuthHeaders();
-      const res = await fetch(`${API_URL}/api/trips/${tripId}/regenerate-day`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          dayNumber,
-          focus: prompt || 'Alternative local highlights and dining',
-        }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.day?.activities) {
-          return data.day.activities.map((a: any, idx: number) => ({
-            id: `act-regen-${Date.now()}-${idx}`,
-            trip_id: tripId,
-            trip_day_id: dayId,
-            title: a.title,
-            description: a.description,
-            category: a.category || 'sightseeing',
-            start_time: a.startTime || '10:00',
-            end_time: a.endTime || '12:00',
-            duration_minutes: a.durationMinutes || 120,
-            location_name: a.locationName || a.title,
-            location_address: a.locationAddress,
-            latitude: a.latitude,
-            longitude: a.longitude,
-            estimated_cost: a.estimatedCost || 0,
-            currency: a.currency || 'USD',
-            booking_required: Boolean(a.bookingRequired),
-            booking_status: a.bookingStatus || 'not_booked',
-            notes: a.notes,
-            order_index: idx,
-            created_at: new Date().toISOString(),
-            updated_at: new Date().toISOString(),
-          }));
-        }
+    const res = await authenticatedFetch(`/api/trips/${encodeURIComponent(tripId)}/regenerate-day`, {
+      method: 'POST',
+      body: JSON.stringify({
+        dayNumber,
+        focus: prompt || 'Alternative local highlights and dining',
+      }),
+    });
+
+    if (res.ok) {
+      const data = await res.json();
+      if (data.day?.activities) {
+        return data.day.activities.map((a: any, idx: number) => ({
+          id: `act-regen-${Date.now()}-${idx}`,
+          trip_id: tripId,
+          trip_day_id: dayId,
+          title: a.title,
+          description: a.description,
+          category: a.category || 'sightseeing',
+          start_time: a.startTime || '10:00',
+          end_time: a.endTime || '12:00',
+          duration_minutes: a.durationMinutes || 120,
+          location_name: a.locationName || a.title,
+          location_address: a.locationAddress,
+          latitude: a.latitude,
+          longitude: a.longitude,
+          estimated_cost: a.estimatedCost || 0,
+          currency: a.currency || 'USD',
+          booking_required: Boolean(a.bookingRequired),
+          booking_status: a.bookingStatus || 'not_booked',
+          notes: a.notes,
+          order_index: idx,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        }));
       }
-    } catch (e) {
-      // fallback
     }
 
-    return simulateRegenerateDayActivities(tripId, dayId);
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.message || err.error || 'Could not regenerate day itinerary.');
   },
 
   /**
    * Run agentic validation checks on trip (budget, distances, opening hours)
    */
   async validateTrip(tripId: string, trip: Trip, activities: Activity[]): Promise<ValidationResult> {
-    try {
-      const headers = await getAuthHeaders();
-      const res = await fetch(`${API_URL}/api/trips/${tripId}/validate`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ trip, activities }),
-      });
-      if (res.ok) return await res.json();
-    } catch (e) {
-      // fallback
+    const res = await authenticatedFetch(`/api/trips/${encodeURIComponent(tripId)}/validate`, {
+      method: 'POST',
+      body: JSON.stringify({ trip, activities }),
+    });
+
+    if (res.ok) {
+      const data = await res.json();
+      if (typeof data.score === 'number' && Array.isArray(data.checks)) {
+        return data as ValidationResult;
+      }
+      const report = data.validation;
+      if (report) {
+        const penalty = (report.errorCount || 0) * 15 + (report.warningCount || 0) * 5;
+        const computedScore = Math.max(40, Math.min(100, 100 - penalty));
+        return {
+          valid: Boolean(report.isValid ?? true),
+          score: computedScore,
+          checks: Array.isArray(report.issues)
+            ? report.issues.map((issue: any) => ({
+                type:
+                  issue.category === 'budget_overrun'
+                    ? 'budget'
+                    : issue.category === 'travel_time'
+                    ? 'distance'
+                    : issue.category === 'time_overlap'
+                    ? 'schedule'
+                    : 'hours',
+                status: issue.severity === 'error' ? 'fail' : issue.severity === 'warning' ? 'warning' : 'pass',
+                message: issue.message,
+              }))
+            : [],
+        };
+      }
     }
 
-    return simulateTripValidation(trip, activities);
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.message || err.error || 'Could not validate trip itinerary.');
   }
 };
 

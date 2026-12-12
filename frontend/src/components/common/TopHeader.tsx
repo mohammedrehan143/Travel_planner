@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Search, Bell, Menu, X, User as UserIcon, LogOut, CheckCircle2, Shield } from 'lucide-react';
+import { Search, Bell, Menu, X, User as UserIcon, LogOut, CheckCircle2, Shield, LogIn } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 
 interface TopHeaderProps {
@@ -12,7 +12,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   onToggleMobileMenu,
   onOpenSearch,
 }) => {
-  const { user, profile, signOut, isDemoMode } = useAuth();
+  const { user, profile, signOut, isDemoMode, isAuthenticated } = useAuth();
   const navigate = useNavigate();
   const [profileDropdownOpen, setProfileDropdownOpen] = useState(false);
   const [hasUnreadNotification, setHasUnreadNotification] = useState(true);
@@ -119,18 +119,34 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
             <div className="absolute right-0 mt-2 w-56 rounded-2xl bg-white shadow-xl border border-neutral-200 py-2 z-50 animate-in fade-in zoom-in-95 duration-150">
               <div className="px-4 py-2 border-b border-neutral-100">
                 <p className="text-sm font-bold text-neutral-900 truncate">
-                  {profile?.full_name || 'Traveler'}
+                  {isDemoMode ? 'Demo Mode User' : (profile?.full_name || 'Traveler')}
                 </p>
                 <p className="text-xs text-neutral-500 truncate">
-                  {user?.email || profile?.phone || 'trip.pilot@demo.ai'}
+                  {isDemoMode ? 'Local preview only' : (user?.email || profile?.phone || 'Signed-in traveler')}
                 </p>
-                <div className="mt-1 flex items-center gap-1.5 text-[11px] text-[#1E60FF] font-semibold">
-                  <CheckCircle2 className="w-3.5 h-3.5 text-[#1E60FF]" />
-                  <span>{isDemoMode ? 'Active Workspace' : 'Supabase Connected'}</span>
+                <div className={`mt-1 flex items-center gap-1.5 text-[11px] font-semibold ${isDemoMode ? 'text-amber-700' : 'text-[#1E60FF]'}`}>
+                  <CheckCircle2 className={`w-3.5 h-3.5 ${isDemoMode ? 'text-amber-600' : 'text-[#1E60FF]'}`} />
+                  <span>
+                    {isDemoMode
+                      ? 'Demo Mode (Sign In for AI)'
+                      : isAuthenticated
+                      ? 'Supabase Connected'
+                      : 'Session Expired'}
+                  </span>
                 </div>
               </div>
 
               <div className="py-1">
+                {isDemoMode && (
+                  <Link
+                    to="/auth"
+                    onClick={() => setProfileDropdownOpen(false)}
+                    className="flex items-center gap-2.5 px-4 py-2 text-xs font-bold text-[#1E60FF] hover:bg-blue-50 transition-colors"
+                  >
+                    <LogIn className="w-4 h-4" />
+                    <span>Sign In to Real Account</span>
+                  </Link>
+                )}
                 <Link
                   to="/wizard"
                   onClick={() => setProfileDropdownOpen(false)}

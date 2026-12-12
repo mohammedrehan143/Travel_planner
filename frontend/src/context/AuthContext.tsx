@@ -12,6 +12,8 @@ const API_URL = (
 ).replace(/\/api\/?$/, '').replace(/\/+$/, '').trim();
 import { UserProfile } from '../types';
 
+export const AUTH_EXPIRED_EVENT = 'trippilot:auth-expired';
+
 export interface SignUpPayload {
   fullName: string;
   phone?: string;
@@ -26,6 +28,7 @@ interface AuthContextType {
   session: Session | null;
   loading: boolean;
   isDemoMode: boolean;
+  isAuthenticated: boolean;
   signInWithDemo: () => Promise<void>;
   signInWithEmail: (email: string, password: string) => Promise<{ error?: string }>;
   signUpWithDetails: (payload: SignUpPayload) => Promise<{ error?: string; message?: string }>;
@@ -60,64 +63,123 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
-  const [isDemoMode, setIsDemoMode] = useState<boolean>(true);
+  const [isDemoMode, setIsDemoMode] = useState<boolean>(false);
+
+  const applyDemoSession = (customProfile?: UserProfile) => {
+    const demoProfile = customProfile || createDemoProfile();
+    localStorage.setItem('trippilot_demo_user', 'true');
+    localStorage.removeItem('trippilot_current_user_id');
+    setSession(null);
+    setProfile(demoProfile);
+    setUser(createDemoUser(demoProfile));
+    setIsDemoMode(true);
+  };
 
   useEffect(() => {
-    // Keep a local development session when the user explicitly chose the demo,
-    // or when this workspace has no Supabase configuration.
-    const storedDemoUser = localStorage.getItem('trippilot_demo_user');
-    if (storedDemoUser || !isSupabaseConfigured) {
-      const demoProfile = createDemoProfile();
-      setProfile(demoProfile);
-      setUser(createDemoUser(demoProfile));
-      setIsDemoMode(true);
+    let isMounted = true;
+
+    // If Supabase is not configured in this environment, fall back to local demo mode
+    if (!isSupabaseConfigured) {
+      applyDemoSession();
       setLoading(false);
       return;
     }
 
-    // Real Supabase session check
-    supabase.auth.getSession().then(({ data: { session: currentSession } }) => {
-      setSession(currentSession);
-      setUser(currentSession?.user ?? null);
-      if (currentSession?.user) {
-        setIsDemoMode(false);
-        fetchProfile(currentSession.user.id);
-      }
-      setLoading(false);
-    });
+    // Listen for unrecoverable 401/expired-session events from TripPilotAPI
+    const handleAuthExpired = () => {
+      if (!isMounted) return;
+      console.warn('[Auth] Session invalidated after 401/refresh failure; clearing local Supabase session.');
+      localStorage.removeItem('trippilot_current_user_id');
+      localStorage.removeItem('trippilot_demo_user');
+      supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+      setSession(null);
+      setUser(null);
+      setProfile(null);
+      setIsDemoMode(false);
+    };
+    window.addEventListener(AUTH_EXPIRED_EVENT, handleAuthExpired);
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, currentSession) => {
+    // Always subscribe to Supabase auth state changes so real login/refresh works even from demo mode
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, currentSession) => {
+      if (!isMounted) return;
+
       const nextUser = currentSession?.user ?? null;
+      const hasValidSession = Boolean(nextUser && currentSession?.access_token);
       const prevStoredUid = localStorage.getItem('trippilot_current_user_id');
 
-      // Detect account switch: if previous user ID existed and new user is different
-      if (prevStoredUid && nextUser?.id && prevStoredUid !== nextUser.id) {
-        console.log(`[Auth] Switched account from ${prevStoredUid} to ${nextUser.id}. Purging previous account cache.`);
-        LocalStore.resetAll();
-      }
+      if (hasValidSession && nextUser) {
+        // Detect account switch: if previous user ID existed and new user is different
+        if (prevStoredUid && prevStoredUid !== nextUser.id) {
+          console.log(`[Auth] Switched account from ${prevStoredUid} to ${nextUser.id}. Purging previous account cache.`);
+          LocalStore.resetAll();
+        }
 
-      if (nextUser?.id) {
         localStorage.setItem('trippilot_current_user_id', nextUser.id);
-      } else {
-        localStorage.removeItem('trippilot_current_user_id');
-      }
+        localStorage.removeItem('trippilot_demo_user');
 
-      setSession(currentSession);
-      setUser(nextUser);
-      if (nextUser) {
+        if (event === 'TOKEN_REFRESHED') {
+          console.info('[Auth] Supabase session token refreshed.');
+        }
+
+        setSession(currentSession);
+        setUser(nextUser);
         setIsDemoMode(false);
         fetchProfile(nextUser.id);
-        if (_event === 'SIGNED_IN') {
+        if (event === 'SIGNED_IN') {
           const nowIso = new Date().toISOString();
           supabase.from('profiles').update({ last_login_at: nowIso, updated_at: nowIso }).eq('id', nextUser.id).then();
         }
-      } else {
-        setProfile(null);
+        setLoading(false);
+        return;
+      }
+
+      // Preserve explicit local demo user during initial empty Supabase check
+      if (event === 'INITIAL_SESSION' && localStorage.getItem('trippilot_demo_user') === 'true') {
+        setLoading(false);
+        return;
+      }
+
+      localStorage.removeItem('trippilot_current_user_id');
+      setSession(null);
+      setUser(null);
+      setProfile(null);
+      if (event === 'SIGNED_OUT') {
+        setIsDemoMode(false);
       }
       setLoading(false);
     });
 
-    return () => subscription.unsubscribe();
+    // Check if a real Supabase session exists first; otherwise restore demo state if requested
+    supabase.auth.getSession().then(({ data: { session: currentSession }, error }) => {
+      if (!isMounted) return;
+
+      if (error) {
+        console.warn('[Auth] Initial Supabase getSession error:', error.message);
+      }
+
+      if (currentSession?.user && currentSession.access_token) {
+        localStorage.removeItem('trippilot_demo_user');
+        localStorage.setItem('trippilot_current_user_id', currentSession.user.id);
+        setSession(currentSession);
+        setUser(currentSession.user);
+        setIsDemoMode(false);
+        fetchProfile(currentSession.user.id);
+      } else if (localStorage.getItem('trippilot_demo_user') === 'true') {
+        applyDemoSession();
+      } else {
+        setSession(null);
+        setUser(null);
+        setProfile(null);
+        setIsDemoMode(false);
+      }
+      setLoading(false);
+    });
+
+    return () => {
+      isMounted = false;
+      window.removeEventListener(AUTH_EXPIRED_EVENT, handleAuthExpired);
+      subscription.unsubscribe();
+    };
   }, []);
 
   const fetchProfile = async (userId: string) => {
@@ -138,18 +200,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const signInWithDemo = async () => {
     setLoading(true);
-    const demoProfile = createDemoProfile();
-    localStorage.setItem('trippilot_demo_user', 'true');
-    setProfile(demoProfile);
-    setUser(createDemoUser(demoProfile));
-    setIsDemoMode(true);
+    if (isSupabaseConfigured) {
+      await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+    }
+    applyDemoSession();
     setLoading(false);
   };
 
   const signInWithEmail = async (identifier: string, password: string) => {
     let cleanIdentifier = identifier.trim();
 
-    // If identifier is a phone number, look up corresponding email via backend lookup
+    // If identifier is a phone number, look up corresponding email via backend lookup (dev only)
     if (looksLikePhoneNumber(cleanIdentifier) && !cleanIdentifier.includes('@')) {
       try {
         const resp = await fetch(`${API_URL}/api/auth/lookup-identifier`, {
@@ -157,6 +218,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ identifier: cleanIdentifier }),
         });
+        if (resp.status === 403) {
+          return { error: 'Phone number sign-in is disabled in production. Please sign in with your email address.' };
+        }
         if (resp.ok) {
           const json = await resp.json();
           if (json.email) {
@@ -181,24 +245,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         created_at: now,
         updated_at: now,
       };
-      setProfile(demoProfile);
-      setUser({
-        id: demoProfile.id,
-        email: demoProfile.email,
-        app_metadata: {},
-        user_metadata: {},
-        aud: 'authenticated',
-        created_at: demoProfile.created_at,
-      } as unknown as User);
-      setIsDemoMode(true);
+      applyDemoSession(demoProfile);
       setLoading(false);
       return {};
     }
 
     let { data, error } = await supabase.auth.signInWithPassword({ email: cleanEmail, password });
 
-    // If user is unconfirmed, auto-confirm via backend and retry login immediately
-    if (error && (error.message.includes('Email not confirmed') || (error as any).code === 'email_not_confirmed')) {
+    // In local development only, auto-confirm unconfirmed accounts via backend dev helper
+    if (
+      import.meta.env.DEV &&
+      error &&
+      (error.message.includes('Email not confirmed') || (error as any).code === 'email_not_confirmed')
+    ) {
       try {
         const confirmRes = await fetch(`${API_URL}/api/auth/confirm-user`, {
           method: 'POST',
@@ -215,16 +274,26 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     }
 
-    if (!error && data?.user) {
-      localStorage.removeItem('trippilot_demo_user');
-      setUser(data.user);
-      setSession(data.session);
-      setIsDemoMode(false);
-      const nowIso = new Date().toISOString();
-      supabase.from('profiles').update({ last_login_at: nowIso, updated_at: nowIso }).eq('id', data.user.id).then();
-      await fetchProfile(data.user.id);
+    if (error) {
+      return { error: error.message };
     }
-    return error ? { error: error.message } : {};
+
+    if (!data?.user || !data?.session?.access_token) {
+      console.warn('[Auth] Sign-in returned no active Supabase session/access token.');
+      return {
+        error: 'Sign-in did not produce an active session. Please verify your email address and try again.'
+      };
+    }
+
+    localStorage.removeItem('trippilot_demo_user');
+    localStorage.setItem('trippilot_current_user_id', data.user.id);
+    setUser(data.user);
+    setSession(data.session);
+    setIsDemoMode(false);
+    const nowIso = new Date().toISOString();
+    supabase.from('profiles').update({ last_login_at: nowIso, updated_at: nowIso }).eq('id', data.user.id).then();
+    await fetchProfile(data.user.id);
+    return {};
   };
 
   const signUpWithDetails = async ({ fullName, phone, email, password, termsAccepted }: SignUpPayload) => {
@@ -235,42 +304,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     const cleanEmail = email.trim().toLowerCase();
-
-    // 1. Try server-side registration with auto-confirmation and profile creation first
-    try {
-      const resp = await fetch(`${API_URL}/api/auth/register`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          email: cleanEmail,
-          password,
-          fullName: fullName.trim(),
-          phone: formattedPhone || undefined,
-          termsAccepted,
-        }),
-      });
-
-      if (resp.ok) {
-        // User created and auto-confirmed in Supabase! Sign in immediately to acquire JWT session
-        const { data: signinData, error: signinErr } = await supabase.auth.signInWithPassword({
-          email: cleanEmail,
-          password,
-        });
-
-        if (!signinErr && signinData?.user) {
-          localStorage.removeItem('trippilot_demo_user');
-          setUser(signinData.user);
-          setSession(signinData.session);
-          setIsDemoMode(false);
-          const nowIso = new Date().toISOString();
-          supabase.from('profiles').update({ last_login_at: nowIso, updated_at: nowIso }).eq('id', signinData.user.id).then();
-          await fetchProfile(signinData.user.id);
-          return {};
-        }
-      }
-    } catch (apiErr) {
-      console.warn('Backend registration failed, using direct client sign up:', apiErr);
-    }
 
     if (!isSupabaseConfigured) {
       const now = new Date().toISOString();
@@ -285,6 +318,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         created_at: now,
         updated_at: now,
       };
+      localStorage.setItem('trippilot_demo_user', 'true');
+      setSession(null);
       setProfile(customProfile);
       setUser({
         id: customProfile.id,
@@ -303,7 +338,50 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return {};
     }
 
-    // 2. Direct client sign up
+    // In local development, try dev backend registration helper (auto-confirms in non-production)
+    if (import.meta.env.DEV) {
+      try {
+        const resp = await fetch(`${API_URL}/api/auth/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: cleanEmail,
+            password,
+            fullName: fullName.trim(),
+            phone: formattedPhone || undefined,
+            termsAccepted,
+          }),
+        });
+
+        if (resp.status === 409) {
+          const errJson = await resp.json().catch(() => ({}));
+          return { error: errJson.error || 'An account with this email already exists. Please sign in instead.' };
+        }
+
+        if (resp.ok) {
+          const { data: signinData, error: signinErr } = await supabase.auth.signInWithPassword({
+            email: cleanEmail,
+            password,
+          });
+
+          if (!signinErr && signinData?.user && signinData?.session?.access_token) {
+            localStorage.removeItem('trippilot_demo_user');
+            localStorage.setItem('trippilot_current_user_id', signinData.user.id);
+            setUser(signinData.user);
+            setSession(signinData.session);
+            setIsDemoMode(false);
+            const nowIso = new Date().toISOString();
+            supabase.from('profiles').update({ last_login_at: nowIso, updated_at: nowIso }).eq('id', signinData.user.id).then();
+            await fetchProfile(signinData.user.id);
+            return {};
+          }
+        }
+      } catch (apiErr) {
+        console.warn('Backend dev registration failed, using direct client sign up:', apiErr);
+      }
+    }
+
+    // Direct Supabase client signUp (sends confirmation email or grants session immediately)
     const { data, error } = await supabase.auth.signUp({
       email: cleanEmail,
       password,
@@ -329,33 +407,40 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { error: 'Supabase did not return a new user. Please check your registration settings and try again.' };
     }
 
-    // Auto-confirm via backend if no immediate session
-    if (!data.session) {
-      try {
-        const confirmRes = await fetch(`${API_URL}/api/auth/confirm-user`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: cleanEmail }),
-        });
-        if (confirmRes.ok) {
-          const retry = await supabase.auth.signInWithPassword({ email: cleanEmail, password });
-          if (retry.data?.user) {
-            localStorage.removeItem('trippilot_demo_user');
-            setUser(retry.data.user);
-            setSession(retry.data.session);
-            setIsDemoMode(false);
-            await fetchProfile(retry.data.user.id);
-            return {};
+    if (Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+      return { error: 'An account with this email already exists. Please sign in instead.' };
+    }
+
+    if (!data.session?.access_token) {
+      if (import.meta.env.DEV) {
+        try {
+          const confirmRes = await fetch(`${API_URL}/api/auth/confirm-user`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: cleanEmail }),
+          });
+          if (confirmRes.ok) {
+            const retry = await supabase.auth.signInWithPassword({ email: cleanEmail, password });
+            if (retry.data?.user && retry.data?.session?.access_token) {
+              localStorage.removeItem('trippilot_demo_user');
+              localStorage.setItem('trippilot_current_user_id', retry.data.user.id);
+              setUser(retry.data.user);
+              setSession(retry.data.session);
+              setIsDemoMode(false);
+              await fetchProfile(retry.data.user.id);
+              return {};
+            }
           }
-        }
-      } catch (e) {}
+        } catch (e) {}
+      }
 
       return {
-        message: 'Account created! If confirmation is required, please check your email.',
+        message: 'Account created! Please check your email and confirm your address before signing in.',
       };
     }
 
     localStorage.removeItem('trippilot_demo_user');
+    localStorage.setItem('trippilot_current_user_id', data.user.id);
 
     // Create/update profile row under authenticated session
     const { data: savedProfile } = await supabase
@@ -397,7 +482,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setUser(null);
     setProfile(null);
     setSession(null);
+    setIsDemoMode(false);
   };
+
+  const isAuthenticated = Boolean(
+    isSupabaseConfigured &&
+    !isDemoMode &&
+    user &&
+    !user.id.startsWith('demo-') &&
+    session?.access_token
+  );
 
   return (
     <AuthContext.Provider
@@ -407,6 +501,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         session,
         loading,
         isDemoMode,
+        isAuthenticated,
         signInWithDemo,
         signInWithEmail,
         signUpWithDetails,

@@ -28,9 +28,13 @@ import {
   Palette,
   Wine,
   X,
-  Navigation
+  Navigation,
+  Lock,
+  LogIn
 } from 'lucide-react';
 import { useTrips } from '../context/TripContext';
+import { useAuth } from '../context/AuthContext';
+import { AuthenticationRequiredError } from '../lib/api';
 import { TravelStyle, TripCreateWizardInput } from '../types';
 import {
   getCurrencySymbol,
@@ -49,6 +53,7 @@ export const TripWizardPage: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
   const { createTripWithWizard } = useTrips();
+  const { isDemoMode, isAuthenticated } = useAuth();
 
   const [step, setStep] = useState<number>(1);
   const [isGenerating, setIsGenerating] = useState(false);
@@ -56,6 +61,7 @@ export const TripWizardPage: React.FC = () => {
   const [progressPercent, setProgressPercent] = useState<number>(0);
   const [agentLogs, setAgentLogs] = useState<string[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [authRequiredError, setAuthRequiredError] = useState<boolean>(false);
 
   const timersRef = useRef<number[]>([]);
   const logsContainerRef = useRef<HTMLDivElement>(null);
@@ -220,8 +226,19 @@ export const TripWizardPage: React.FC = () => {
 
   const handleGenerate = async () => {
     if (isGenerating) return;
+    if (!isAuthenticated) {
+      setAuthRequiredError(true);
+      setErrorMsg(
+        isDemoMode
+          ? 'Demo Mode is local-only. Please sign in with a real account to generate AI itineraries and save trips.'
+          : 'Please sign in with your TripPilot account to generate AI itineraries.'
+      );
+      return;
+    }
+
     setIsGenerating(true);
     setErrorMsg(null);
+    setAuthRequiredError(false);
     timersRef.current.forEach(clearTimeout);
     timersRef.current = [];
 
@@ -312,6 +329,7 @@ export const TripWizardPage: React.FC = () => {
       timersRef.current.forEach(clearTimeout);
       timersRef.current = [];
       console.error('Trip generation error', err);
+      setAuthRequiredError(err instanceof AuthenticationRequiredError);
       setErrorMsg(err?.message || 'Failed to generate itinerary. Please try again.');
       setIsGenerating(false);
     }
@@ -330,6 +348,33 @@ export const TripWizardPage: React.FC = () => {
           Our tool-calling AI agent validates schedules, weather, transit, and budgets.
         </p>
       </div>
+
+      {/* Demo Mode / Sign-In Required Notice */}
+      {!isAuthenticated && (
+        <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-950">
+          <div className="flex items-start gap-2.5">
+            <Lock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold">
+                {isDemoMode ? 'Demo Mode Active — Local Preview Only' : 'Real Account Login Required'}
+              </p>
+              <p className="text-amber-800 mt-0.5">
+                {isDemoMode
+                  ? 'You can preview wizard steps in Demo Mode, but real Supabase authentication is required to run backend AI trip orchestration and save trips.'
+                  : 'Please sign in to run TripPilot AI trip orchestration and persist your itineraries.'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => navigate('/auth')}
+            className="px-4 py-2 rounded-xl bg-[#1E60FF] hover:bg-[#0052FF] text-white font-bold flex items-center justify-center gap-1.5 shrink-0 shadow-sm transition-colors"
+          >
+            <LogIn className="w-3.5 h-3.5" />
+            <span>Sign In</span>
+          </button>
+        </div>
+      )}
 
       {/* Step Indicators */}
       {!isGenerating && (
@@ -887,18 +932,33 @@ export const TripWizardPage: React.FC = () => {
 
             {/* Error Banner */}
             {errorMsg && (
-              <div className="mt-4 p-3.5 rounded-2xl bg-red-50 border border-red-200 text-[#DC2626] text-xs flex items-center justify-between gap-2 animate-in fade-in">
-                <div className="flex items-center gap-2">
-                  <AlertTriangle className="w-4 h-4 shrink-0 text-[#DC2626]" />
-                  <span>{errorMsg}</span>
+              <div className="mt-4 p-3.5 rounded-2xl bg-red-50 border border-red-200 text-[#DC2626] text-xs space-y-2.5 animate-in fade-in">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0 text-[#DC2626]" />
+                    <span>{errorMsg}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setErrorMsg(null);
+                      setAuthRequiredError(false);
+                    }}
+                    className="text-red-500 hover:text-red-700 font-bold text-xs shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setErrorMsg(null)}
-                  className="text-red-500 hover:text-red-700 font-bold text-xs shrink-0"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
+                {authRequiredError && (
+                  <button
+                    type="button"
+                    onClick={() => navigate('/auth')}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#1E60FF] hover:bg-[#0052FF] text-white font-bold text-xs shadow-sm transition-colors"
+                  >
+                    <LogIn className="w-3.5 h-3.5" />
+                    <span>Sign In with Real Account</span>
+                  </button>
+                )}
               </div>
             )}
 
@@ -962,10 +1022,11 @@ export const TripWizardPage: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleGenerate}
-                  className="px-6 py-2.5 rounded-xl bg-[#1E60FF] hover:bg-[#0052FF] text-white font-bold text-xs shadow-md flex items-center gap-2 transition-all active:scale-95"
+                  disabled={!isAuthenticated}
+                  className="px-6 py-2.5 rounded-xl bg-[#1E60FF] hover:bg-[#0052FF] text-white font-bold text-xs shadow-md flex items-center gap-2 transition-all active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   <Sparkles className="w-4 h-4 text-white" />
-                  <span>Orchestrate Trip with AI Agent</span>
+                  <span>{isAuthenticated ? 'Orchestrate Trip with AI Agent' : 'Sign In Required to Generate'}</span>
                 </button>
               )}
             </div>

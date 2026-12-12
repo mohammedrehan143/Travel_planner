@@ -13,10 +13,12 @@ import {
   Mic,
   Volume2,
   MessageSquare,
-  PlusCircle
+  PlusCircle,
+  Lock,
+  LogIn
 } from 'lucide-react';
 import { Trip, TripDay, Activity } from '../../types';
-import { TripPilotAPI } from '../../lib/api';
+import { TripPilotAPI, AuthenticationRequiredError } from '../../lib/api';
 import { useTrips } from '../../context/TripContext';
 import { useAuth } from '../../context/AuthContext';
 import { VoiceModePanel } from '../voice/VoiceModePanel';
@@ -39,6 +41,7 @@ interface Message {
     activity: Activity;
   };
   createdTrip?: Trip;
+  authRequired?: boolean;
 }
 
 export const AIChatDrawer: React.FC<AIChatDrawerProps> = ({
@@ -48,7 +51,7 @@ export const AIChatDrawer: React.FC<AIChatDrawerProps> = ({
   currentDay,
 }) => {
   const { addActivity, addPlannedTrip, activeTripActivities, setActiveTripId } = useTrips();
-  const { user } = useAuth();
+  const { user, isDemoMode, isAuthenticated } = useAuth();
   const navigate = useNavigate();
 
   const getChatStorageKey = (uid?: string | null) => {
@@ -141,9 +144,9 @@ export const AIChatDrawer: React.FC<AIChatDrawerProps> = ({
     };
   }, [isOpen, mode, messages.length]);
 
-  // Restore conversation thread from memory/backend if existing
+  // Restore conversation thread from memory/backend if existing (authenticated users only)
   useEffect(() => {
-    if (conversationId && isOpen) {
+    if (conversationId && isOpen && isAuthenticated) {
       TripPilotAPI.getConversation(conversationId)
         .then((session) => {
           if (session && session.messages && session.messages.length > 0) {
@@ -175,7 +178,7 @@ export const AIChatDrawer: React.FC<AIChatDrawerProps> = ({
           setMessages([DEFAULT_INITIAL_MESSAGE]);
         });
     }
-  }, [conversationId, isOpen, user?.id]);
+  }, [conversationId, isOpen, user?.id, isAuthenticated]);
 
   const samplePrompts = [
     'Plan a 3-day trip to Coorg under ₹10,000',
@@ -206,9 +209,31 @@ export const AIChatDrawer: React.FC<AIChatDrawerProps> = ({
     }
   }, [isOpen]);
 
+  const handleNavigateToAuth = () => {
+    globalVoiceController.stopPlayback();
+    onClose();
+    navigate('/auth');
+  };
+
   const handleSend = async (textToSend?: string) => {
     const prompt = (textToSend || input).trim();
     if (!prompt || isThinking) return;
+
+    if (!isAuthenticated) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `msg-auth-${Date.now()}`,
+          sender: 'ai',
+          text: isDemoMode
+            ? 'You are currently in Demo Mode. Real account sign-in is required for AI Chat and persistent backend features.'
+            : 'Please sign in with your TripPilot account to chat with Pilot AI.',
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          authRequired: true,
+        },
+      ]);
+      return;
+    }
 
     const userMsg: Message = {
       id: `msg-${Date.now()}`,
@@ -276,6 +301,7 @@ export const AIChatDrawer: React.FC<AIChatDrawerProps> = ({
         text: response.message,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         createdTrip: newlyCreatedTrip,
+        authRequired: response.authRequired,
         suggestedAction: response.new_activity
           ? {
               type: 'add_activity',
@@ -293,6 +319,7 @@ export const AIChatDrawer: React.FC<AIChatDrawerProps> = ({
           sender: 'ai',
           text: e instanceof Error ? e.message : 'I had trouble processing that request. Please try again.',
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          authRequired: e instanceof AuthenticationRequiredError,
         },
       ]);
     } finally {
@@ -334,8 +361,20 @@ export const AIChatDrawer: React.FC<AIChatDrawerProps> = ({
           setInput(sttRes.text.trim());
         }
       }
-    } catch (e) {
+    } catch (e: any) {
       console.warn('Dictation failed:', e);
+      if (e instanceof AuthenticationRequiredError) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `msg-auth-${Date.now()}`,
+            sender: 'ai',
+            text: e.message,
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            authRequired: true,
+          },
+        ]);
+      }
     }
   };
 
@@ -395,20 +434,26 @@ export const AIChatDrawer: React.FC<AIChatDrawerProps> = ({
     setInput('');
     setIsThinking(false);
 
-    try {
-      const fresh = await TripPilotAPI.createConversation();
-      if (fresh) {
-        setConversationId(fresh.conversationId);
-        localStorage.setItem(getChatStorageKey(user?.id), fresh.conversationId);
-      } else {
+    if (!isAuthenticated) {
+      const fallbackId = crypto.randomUUID();
+      setConversationId(fallbackId);
+      localStorage.setItem(getChatStorageKey(user?.id), fallbackId);
+    } else {
+      try {
+        const fresh = await TripPilotAPI.createConversation();
+        if (fresh) {
+          setConversationId(fresh.conversationId);
+          localStorage.setItem(getChatStorageKey(user?.id), fresh.conversationId);
+        } else {
+          const fallbackId = crypto.randomUUID();
+          setConversationId(fallbackId);
+          localStorage.setItem(getChatStorageKey(user?.id), fallbackId);
+        }
+      } catch {
         const fallbackId = crypto.randomUUID();
         setConversationId(fallbackId);
         localStorage.setItem(getChatStorageKey(user?.id), fallbackId);
       }
-    } catch {
-      const fallbackId = crypto.randomUUID();
-      setConversationId(fallbackId);
-      localStorage.setItem(getChatStorageKey(user?.id), fallbackId);
     }
 
     const greetingMsg: Message = {
@@ -541,6 +586,33 @@ export const AIChatDrawer: React.FC<AIChatDrawerProps> = ({
         />
       ) : (
         <>
+          {/* Demo Mode / Sign-In Required Notice */}
+          {!isAuthenticated && (
+            <div className="mx-4 mt-3 p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-amber-950 space-y-2.5">
+              <div className="flex items-start gap-2">
+                <Lock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                <div className="text-xs leading-relaxed">
+                  <p className="font-bold">
+                    {isDemoMode ? 'Demo Mode Active (Local Preview)' : 'Sign In Required for AI Chat'}
+                  </p>
+                  <p className="text-amber-800 mt-0.5">
+                    {isDemoMode
+                      ? 'Demo accounts stay local to your browser. Sign in with a real Supabase account to use AI Chat, Voice Assistant, and saved backend itineraries.'
+                      : 'Sign in with your TripPilot account to chat with Pilot AI and persist your itinerary modifications.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleNavigateToAuth}
+                className="w-full py-2 px-3 rounded-xl bg-[#1E60FF] hover:bg-[#0052FF] text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition-colors"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span>{isDemoMode ? 'Sign In with Real Account' : 'Sign In / Create Account'}</span>
+              </button>
+            </div>
+          )}
+
           {/* Suggested prompts chips */}
           <div className="px-4 py-2 bg-[#F3F4F6] border-b border-[#E5E7EB] overflow-x-auto">
             <div className="flex items-center gap-1.5 text-[11px] min-w-max">
@@ -551,8 +623,9 @@ export const AIChatDrawer: React.FC<AIChatDrawerProps> = ({
               {samplePrompts.map((sp, idx) => (
                 <button
                   key={idx}
+                  disabled={!isAuthenticated || isThinking}
                   onClick={() => handleSend(sp)}
-                  className="px-2.5 py-1 rounded-full bg-white border border-[#E5E7EB] text-[#171717] hover:border-[#1E60FF] hover:text-[#1E60FF] transition-colors shadow-sm"
+                  className="px-2.5 py-1 rounded-full bg-white border border-[#E5E7EB] text-[#171717] hover:border-[#1E60FF] hover:text-[#1E60FF] transition-colors shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {sp}
                 </button>
@@ -597,6 +670,17 @@ export const AIChatDrawer: React.FC<AIChatDrawerProps> = ({
                       }`}
                     >
                       <p className="whitespace-pre-line">{m.text}</p>
+
+                      {m.authRequired && (
+                        <button
+                          type="button"
+                          onClick={handleNavigateToAuth}
+                          className="mt-2.5 w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-[#1E60FF] hover:bg-[#0052FF] text-white font-semibold text-xs shadow-sm transition-colors"
+                        >
+                          <LogIn className="w-3.5 h-3.5" />
+                          <span>Sign In to Continue</span>
+                        </button>
+                      )}
 
                       {/* Render Newly Planned Trip Card */}
                       {m.createdTrip && (
@@ -703,29 +787,41 @@ export const AIChatDrawer: React.FC<AIChatDrawerProps> = ({
                 type="text"
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
-                placeholder="Ask Pilot or say 'Plan a 3-day trip to Coorg'..."
-                className="flex-1 px-4 py-2.5 rounded-xl border border-[#E5E7EB] text-xs text-[#171717] placeholder:text-neutral-400 focus:outline-none focus:ring-2 focus:ring-[#1E60FF]"
+                disabled={!isAuthenticated}
+                placeholder={
+                  isAuthenticated
+                    ? "Ask Pilot or say 'Plan a 3-day trip to Coorg'..."
+                    : 'Sign in with a real account to chat with Pilot AI...'
+                }
+                className="flex-1 px-4 py-2.5 rounded-xl border border-[#E5E7EB] text-xs text-[#171717] placeholder:text-neutral-400 focus:outline-none focus:ring-2 focus:ring-[#1E60FF] disabled:bg-neutral-100 disabled:cursor-not-allowed"
               />
 
               {/* Quick Dictate Mic Button */}
               <button
                 type="button"
                 onClick={handleQuickDictate}
-                className={`p-2.5 rounded-xl border transition-all ${
+                disabled={!isAuthenticated}
+                className={`p-2.5 rounded-xl border transition-all disabled:opacity-40 disabled:cursor-not-allowed ${
                   isDictating
                     ? 'bg-red-500 text-white animate-pulse border-red-600'
                     : 'bg-neutral-100 hover:bg-neutral-200 text-neutral-600 border-neutral-200'
                 }`}
-                title={isDictating ? 'Listening... Tap to finish' : 'Dictate with voice'}
+                title={
+                  !isAuthenticated
+                    ? 'Sign in to use voice dictation'
+                    : isDictating
+                    ? 'Listening... Tap to finish'
+                    : 'Dictate with voice'
+                }
               >
                 <Mic className="w-4 h-4" />
               </button>
 
               <button
                 type="submit"
-                disabled={!input.trim() || isThinking}
-                className="p-2.5 rounded-xl bg-[#1E60FF] hover:bg-[#0052FF] text-white disabled:opacity-40 transition-colors shadow-sm active:scale-95"
-                title="Send Message"
+                disabled={!isAuthenticated || !input.trim() || isThinking}
+                className="p-2.5 rounded-xl bg-[#1E60FF] hover:bg-[#0052FF] text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors shadow-sm active:scale-95"
+                title={isAuthenticated ? 'Send Message' : 'Sign in to send message'}
               >
                 <Send className="w-4 h-4" />
               </button>

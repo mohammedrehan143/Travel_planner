@@ -5,7 +5,7 @@ import {
   VoiceLanguage,
   globalVoiceController
 } from '../../lib/voice';
-import { TripPilotAPI, VoiceConfigResponse } from '../../lib/api';
+import { TripPilotAPI, VoiceConfigResponse, AuthenticationRequiredError } from '../../lib/api';
 import { VoiceVisualizerOrb } from './VoiceVisualizerOrb';
 import { Trip, TripDay, Activity } from '../../types';
 import {
@@ -24,10 +24,13 @@ import {
   Check,
   AlertCircle,
   PlusCircle,
-  Clock
+  Clock,
+  Lock,
+  LogIn
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { useTrips } from '../../context/TripContext';
+import { useAuth } from '../../context/AuthContext';
 
 interface VoiceModePanelProps {
   trip?: Trip | null;
@@ -58,7 +61,10 @@ export const VoiceModePanel: React.FC<VoiceModePanelProps> = ({
   onNewChat
 }) => {
   const { addActivity, addPlannedTrip, activeTripActivities, setActiveTripId } = useTrips();
+  const { isDemoMode, isAuthenticated } = useAuth();
   const navigate = useNavigate();
+
+  const [authRequiredError, setAuthRequiredError] = useState<boolean>(false);
 
   const [state, setState] = useState<VoiceState>('idle');
   const [volume, setVolume] = useState<number>(0);
@@ -223,8 +229,20 @@ export const VoiceModePanel: React.FC<VoiceModePanelProps> = ({
 
   // Handle Start Recording
   const handleStartListening = async () => {
+    if (!isAuthenticated) {
+      setState('error');
+      setAuthRequiredError(true);
+      setErrorMessage(
+        isDemoMode
+          ? 'Demo Mode is local-only. Please sign in with a real account to use Voice AI.'
+          : 'Please sign in with your TripPilot account to use Voice AI.'
+      );
+      return;
+    }
+
     try {
       clearSilenceTimers();
+      setAuthRequiredError(false);
       setErrorMessage(null);
       setState('listening');
       setTranscript('');
@@ -297,6 +315,13 @@ export const VoiceModePanel: React.FC<VoiceModePanelProps> = ({
             recognizedText = sttRes.text.trim();
           }
         } catch (sttErr: any) {
+          if (sttErr instanceof AuthenticationRequiredError) {
+            setState('error');
+            setAuthRequiredError(true);
+            setErrorMessage(sttErr.message);
+            isProcessingRef.current = false;
+            return;
+          }
           console.warn('Backend STT fallback:', sttErr);
         }
       }
@@ -344,6 +369,14 @@ export const VoiceModePanel: React.FC<VoiceModePanelProps> = ({
             : undefined
         }
       });
+
+      if (response.authRequired) {
+        setState('error');
+        setAuthRequiredError(true);
+        setErrorMessage(response.message);
+        isProcessingRef.current = false;
+        return;
+      }
 
       if (response.conversationId && onConversationIdChange) {
         onConversationIdChange(response.conversationId);
@@ -395,6 +428,7 @@ export const VoiceModePanel: React.FC<VoiceModePanelProps> = ({
     } catch (err: any) {
       console.error('Processing voice query failed:', err);
       setState('error');
+      setAuthRequiredError(err instanceof AuthenticationRequiredError);
       setErrorMessage(err.message || 'Error executing travel request.');
       isProcessingRef.current = false;
     }
@@ -559,6 +593,28 @@ export const VoiceModePanel: React.FC<VoiceModePanelProps> = ({
 
       {/* Main Interactive Stage */}
       <div className="my-auto py-6 flex flex-col items-center justify-center text-center">
+        {/* Auth Required Banner */}
+        {!isAuthenticated && (
+          <div className="mb-3 w-full max-w-sm p-3 bg-amber-50 border border-amber-200 rounded-2xl text-amber-950 text-xs space-y-2 text-left">
+            <div className="flex items-start gap-2">
+              <Lock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <span>
+                {isDemoMode
+                  ? 'Demo Mode is active. Sign in with a real Supabase account to use AI Voice Chat.'
+                  : 'Real account sign-in is required to use AI Voice Chat.'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => navigate('/auth')}
+              className="w-full py-2 px-3 rounded-xl bg-[#1E60FF] hover:bg-[#0052FF] text-white font-bold flex items-center justify-center gap-1.5"
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              <span>Sign In / Register</span>
+            </button>
+          </div>
+        )}
+
         {/* Interactive Orb & Waveform */}
         <VoiceVisualizerOrb
           state={state}
@@ -602,9 +658,21 @@ export const VoiceModePanel: React.FC<VoiceModePanelProps> = ({
 
         {/* Error Banner */}
         {errorMessage && (
-          <div className="mt-3 p-2.5 bg-rose-50 border border-rose-200 rounded-xl text-rose-700 text-xs flex items-center gap-2 max-w-sm">
-            <AlertCircle className="w-4 h-4 shrink-0 text-rose-500" />
-            <span className="text-left">{errorMessage}</span>
+          <div className="mt-3 p-2.5 bg-rose-50 border border-rose-200 rounded-xl text-rose-700 text-xs space-y-2 max-w-sm">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 text-rose-500" />
+              <span className="text-left">{errorMessage}</span>
+            </div>
+            {authRequiredError && (
+              <button
+                type="button"
+                onClick={() => navigate('/auth')}
+                className="w-full py-1.5 px-3 rounded-lg bg-[#1E60FF] hover:bg-[#0052FF] text-white font-bold flex items-center justify-center gap-1.5"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span>Sign In to Continue</span>
+              </button>
+            )}
           </div>
         )}
 
@@ -741,10 +809,11 @@ export const VoiceModePanel: React.FC<VoiceModePanelProps> = ({
             <>
               <button
                 onClick={handleStartListening}
-                className="px-6 py-2.5 rounded-xl bg-[#1E60FF] hover:bg-[#0052FF] text-white text-xs font-bold shadow-md shadow-blue-500/20 flex items-center gap-2 transition-transform active:scale-95"
+                disabled={!isAuthenticated}
+                className="px-6 py-2.5 rounded-xl bg-[#1E60FF] hover:bg-[#0052FF] text-white text-xs font-bold shadow-md shadow-blue-500/20 flex items-center gap-2 transition-transform active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <Mic className="w-4 h-4" />
-                <span>Tap to Speak</span>
+                <span>{isAuthenticated ? 'Tap to Speak' : 'Sign In to Speak'}</span>
               </button>
 
               {assistantReply && (
