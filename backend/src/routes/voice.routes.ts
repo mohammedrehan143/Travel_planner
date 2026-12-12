@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { VoiceController } from '../controllers/voice.controller.js';
 import { requireAuth } from '../middleware/auth.js';
 import { validateBody } from '../middleware/validateRequest.js';
-import { chatRateLimiter } from '../middleware/rateLimiter.js';
+import { chatRateLimiter, apiRateLimiter } from '../middleware/rateLimiter.js';
 import { z } from 'zod';
 
 const router = Router();
@@ -39,7 +39,7 @@ router.post(
   VoiceController.synthesize
 );
 
-// GET /api/voice/config - Get available languages, voices, and provider statuses
-router.get('/config', requireAuth, VoiceController.getConfig);
+// GET /api/voice/config - Get available languages, voices, and provider statuses (public non-sensitive config)
+router.get('/config', apiRateLimiter, VoiceController.getConfig);
 
 export default router;
