@@ -30,7 +30,10 @@ import {
   Square,
   PartyPopper,
   LogIn,
-  X
+  X,
+  History,
+  RotateCcw,
+  Lock
 } from 'lucide-react';
 import { useTrips } from '../context/TripContext';
 import { useAuth } from '../context/AuthContext';
@@ -45,7 +48,9 @@ import { PDFExportView } from '../components/itinerary/PDFExportView';
 import { CuratedVenuesSection } from '../components/itinerary/CuratedVenuesSection';
 import { TripSubDomainsSection } from '../components/itinerary/TripSubDomainsSection';
 import { BestWishesModal } from '../components/itinerary/BestWishesModal';
-import { Activity, TripDay } from '../types';
+import { ItineraryRewriteModal } from '../components/itinerary/ItineraryRewriteModal';
+import { ItineraryHistoryModal } from '../components/itinerary/ItineraryHistoryModal';
+import { Activity, TripDay, DayRewritePreview, ItineraryVersionRecord } from '../types';
 import { TripPilotAPI, AuthenticationRequiredError } from '../lib/api';
 import { formatCurrency, getCurrencySymbol } from '../lib/currency';
 import { getAccurateFlightEstimate } from '../lib/flightPricing';
@@ -72,6 +77,10 @@ export const ItineraryPage: React.FC = () => {
     deleteActivity,
     reorderActivities,
     regenerateDay,
+    previewRegenerateDay,
+    applyDayRewrite,
+    listDayVersions,
+    restoreDayVersion,
   } = useTrips();
 
   // Find target trip
@@ -110,6 +119,16 @@ export const ItineraryPage: React.FC = () => {
   const [isValidating, setIsValidating] = useState(false);
   const [validationScore, setValidationScore] = useState<number | null>(96);
   const [actionError, setActionError] = useState<{ message: string; authRequired: boolean } | null>(null);
+
+  // Pin / Preview / Version History & Rollback state
+  const [lockedIdsByDay, setLockedIdsByDay] = useState<Record<string, string[]>>({});
+  const [rewritePreview, setRewritePreview] = useState<DayRewritePreview | null>(null);
+  const [rewriteModalOpen, setRewriteModalOpen] = useState(false);
+  const [isApplyingRewrite, setIsApplyingRewrite] = useState(false);
+  const [historyModalOpen, setHistoryModalOpen] = useState(false);
+  const [dayVersions, setDayVersions] = useState<ItineraryVersionRecord[]>([]);
+  const [restoringVersionId, setRestoringVersionId] = useState<string | null>(null);
+  const [lastBackupVersion, setLastBackupVersion] = useState<ItineraryVersionRecord | null>(null);
 
   // Activity Selection & Trip Activation State
   const [selectedActivityIds, setSelectedActivityIds] = useState<Set<string>>(new Set());
@@ -206,6 +225,43 @@ export const ItineraryPage: React.FC = () => {
     reorderActivities(currentDay.id, items);
   };
 
+  const lockedStorageKey = (tripId: string, dayId: string) => `trippilot_locked_acts_${tripId}_${dayId}`;
+  const currentLockedIds = currentDay
+    ? lockedIdsByDay[currentDay.id] || (() => {
+        try {
+          const raw = localStorage.getItem(lockedStorageKey(trip?.id || '', currentDay.id));
+          return raw ? (JSON.parse(raw) as string[]) : [];
+        } catch {
+          return [];
+        }
+      })()
+    : [];
+
+  const toggleLockActivity = (actId: string) => {
+    if (!currentDay || !trip) return;
+    const exists = currentLockedIds.includes(actId);
+    const next = exists ? currentLockedIds.filter((i) => i !== actId) : [...currentLockedIds, actId];
+    setLockedIdsByDay((prev) => ({ ...prev, [currentDay.id]: next }));
+    try {
+      localStorage.setItem(lockedStorageKey(trip.id, currentDay.id), JSON.stringify(next));
+    } catch {
+      // Ignore storage error
+    }
+  };
+
+  const refreshDayVersions = async () => {
+    if (!trip || !currentDay) return;
+    const list = await listDayVersions(trip.id, currentDay.day_number);
+    setDayVersions(list);
+  };
+
+  React.useEffect(() => {
+    if (trip?.id && currentDay?.day_number) {
+      refreshDayVersions();
+      setLastBackupVersion(null);
+    }
+  }, [trip?.id, currentDay?.id]);
+
   const handleRegenerateDay = async () => {
     if (!currentDay) return;
     setActionError(null);
@@ -220,14 +276,60 @@ export const ItineraryPage: React.FC = () => {
     }
     setIsRegenerating(true);
     try {
-      await regenerateDay(currentDay.id, undefined, currentDay.day_number);
+      // Always generate a preview first — never overwrite without traveler approval
+      const preview = await previewRegenerateDay(currentDay.id, currentLockedIds);
+      setRewritePreview(preview);
+      setRewriteModalOpen(true);
     } catch (err: any) {
       setActionError({
-        message: err?.message || 'Could not regenerate this day.',
+        message: err?.message || 'Could not generate a rewrite preview for this day.',
         authRequired: err instanceof AuthenticationRequiredError,
       });
     } finally {
       setIsRegenerating(false);
+    }
+  };
+
+  const handleConfirmApplyRewrite = async () => {
+    if (!currentDay || !rewritePreview) return;
+    setIsApplyingRewrite(true);
+    try {
+      const saved = await applyDayRewrite(
+        currentDay.id,
+        rewritePreview.proposedActivities,
+        `Backup before applying Day ${currentDay.day_number} rewrite`,
+        rewritePreview.theme,
+        rewritePreview.summary
+      );
+      setLastBackupVersion(saved);
+      setRewriteModalOpen(false);
+      setRewritePreview(null);
+      await refreshDayVersions();
+    } catch (err: any) {
+      setActionError({
+        message: err?.message || 'Could not apply proposed changes.',
+        authRequired: err instanceof AuthenticationRequiredError,
+      });
+    } finally {
+      setIsApplyingRewrite(false);
+    }
+  };
+
+  const handleRestoreVersion = async (version: ItineraryVersionRecord) => {
+    if (!trip || !currentDay) return;
+    setRestoringVersionId(version.id);
+    try {
+      const backup = await restoreDayVersion(trip.id, currentDay.id, currentDay.day_number, version);
+      setLastBackupVersion(backup);
+      setHistoryModalOpen(false);
+      await refreshDayVersions();
+    } catch (err: any) {
+      setActionError({
+        message: err?.message || 'Could not restore this snapshot.',
+        authRequired: err instanceof AuthenticationRequiredError,
+      });
+    } finally {
+      setRestoringVersionId(null);
     }
   };
 
@@ -517,13 +619,25 @@ export const ItineraryPage: React.FC = () => {
                 )}
 
                 <button
+                  onClick={() => {
+                    refreshDayVersions();
+                    setHistoryModalOpen(true);
+                  }}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#E5E7EB] bg-white hover:bg-[#F3F4F6] text-[#171717] text-xs font-semibold shadow-sm transition-colors"
+                  title="View saved snapshots and restore a previous version of this day"
+                >
+                  <History className="w-3.5 h-3.5 text-[#1E60FF]" />
+                  <span>History{dayVersions.length > 0 ? ` (${dayVersions.length})` : ''}</span>
+                </button>
+
+                <button
                   onClick={handleRegenerateDay}
                   disabled={isRegenerating}
                   className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#E5E7EB] bg-white hover:bg-[#F3F4F6] text-[#171717] text-xs font-semibold shadow-sm transition-colors"
-                  title="Ask AI to suggest alternative activities for this day"
+                  title="Preview alternative activities for this day (pinned stops stay untouched)"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 text-[#1E60FF] ${isRegenerating ? 'animate-spin' : ''}`} />
-                  <span>Regenerate Day</span>
+                  <span>{isRegenerating ? 'Previewing...' : 'Regenerate Day'}</span>
                 </button>
 
                 <button
@@ -566,13 +680,49 @@ export const ItineraryPage: React.FC = () => {
             </div>
           </div>
 
+          {/* Instant Undo Banner after a rewrite or restore */}
+          {lastBackupVersion && (
+            <div className="p-3.5 rounded-2xl bg-blue-50 border border-blue-200 text-blue-950 text-xs flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <History className="w-4 h-4 text-[#1E60FF] shrink-0" />
+                <span>
+                  Updated Day {currentDay?.day_number}. Previous plan saved as <strong>v{lastBackupVersion.versionNumber}</strong>.
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleRestoreVersion(lastBackupVersion)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#1E60FF] hover:bg-[#0052FF] text-white font-bold shadow-xs"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Undo (Restore v{lastBackupVersion.versionNumber})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLastBackupVersion(null)}
+                  className="p-1 text-blue-700 hover:text-blue-950"
+                  aria-label="Dismiss undo banner"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Activity Selection Controls Toolbar */}
           {dayActivities.length > 0 && (
             <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-xl bg-[#F3F4F6] border border-[#E5E7EB] text-xs">
               <div className="flex items-center gap-2">
                 <CheckSquare className="w-4 h-4 text-[#1E60FF]" />
                 <span className="font-bold text-[#171717]">
-                  Select Activities to Include in Your Journey ({selectedActivityIds.size} of {dayActivities.length} selected)
+                  Select Activities to Include ({selectedActivityIds.size}/{dayActivities.length})
+                  {currentLockedIds.length > 0 && (
+                    <span className="ml-2 inline-flex items-center gap-1 text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full text-[10px] font-bold">
+                      <Lock className="w-3 h-3" />
+                      {currentLockedIds.length} pinned
+                    </span>
+                  )}
                 </span>
               </div>
               <div className="flex items-center gap-2">
@@ -604,7 +754,9 @@ export const ItineraryPage: React.FC = () => {
                   index={index}
                   totalActivities={dayActivities.length}
                   isSelected={selectedActivityIds.has(act.id)}
+                  isLocked={currentLockedIds.includes(act.id)}
                   onToggleSelect={() => toggleSelectActivity(act.id)}
+                  onToggleLock={() => toggleLockActivity(act.id)}
                   onEdit={(activity) => {
                     setEditingActivity(activity);
                     setEditModalOpen(true);
@@ -821,6 +973,34 @@ export const ItineraryPage: React.FC = () => {
         onRedirect={handleRedirectToMyTrips}
         onClose={() => setBestWishesModalOpen(false)}
       />
+
+      {/* Preview / Diff / Confirm Modal before regenerating a day */}
+      <ItineraryRewriteModal
+        isOpen={rewriteModalOpen}
+        preview={rewritePreview}
+        currency={trip.currency}
+        isApplying={isApplyingRewrite}
+        isRerolling={isRegenerating}
+        onCancel={() => {
+          setRewriteModalOpen(false);
+          setRewritePreview(null);
+        }}
+        onReroll={handleRegenerateDay}
+        onConfirmApply={handleConfirmApplyRewrite}
+      />
+
+      {/* Saved Version History & Restore Modal */}
+      {currentDay && (
+        <ItineraryHistoryModal
+          isOpen={historyModalOpen}
+          dayNumber={currentDay.day_number}
+          versions={dayVersions}
+          currency={trip.currency}
+          restoringId={restoringVersionId}
+          onClose={() => setHistoryModalOpen(false)}
+          onRestore={handleRestoreVersion}
+        />
+      )}
     </div>
   );
 };

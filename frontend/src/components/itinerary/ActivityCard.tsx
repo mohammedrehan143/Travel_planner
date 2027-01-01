@@ -15,7 +15,9 @@ import {
   Trees,
   ShoppingBag,
   Sparkles,
-  Coffee
+  Coffee,
+  Lock,
+  Unlock
 } from 'lucide-react';
 import { Activity, ActivityCategory } from '../../types';
 import { formatCurrency } from '../../lib/currency';
@@ -25,7 +27,9 @@ interface ActivityCardProps {
   index: number;
   totalActivities: number;
   isSelected?: boolean;
+  isLocked?: boolean;
   onToggleSelect?: () => void;
+  onToggleLock?: () => void;
   onEdit: (activity: Activity) => void;
   onDelete: (activityId: string) => void;
   onMoveUp?: () => void;
@@ -75,7 +79,9 @@ export const ActivityCard: React.FC<ActivityCardProps> = ({
   index,
   totalActivities,
   isSelected = true,
+  isLocked = false,
   onToggleSelect,
+  onToggleLock,
   onEdit,
   onDelete,
   onMoveUp,
@@ -186,6 +192,23 @@ export const ActivityCard: React.FC<ActivityCardProps> = ({
               className="p-1 rounded text-neutral-400 hover:text-[#171717] hover:bg-[#F3F4F6] disabled:opacity-20 disabled:hover:bg-transparent"
             >
               <ChevronDown className="w-4 h-4" />
+            </button>
+          )}
+
+          {/* Lock / Pin Activity for Rewrites */}
+          {onToggleLock && (
+            <button
+              type="button"
+              onClick={onToggleLock}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                isLocked
+                  ? 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
+                  : 'bg-white text-[#525252] border-[#E5E7EB] hover:text-[#171717] hover:bg-[#F3F4F6]'
+              }`}
+              title={isLocked ? 'Pinned: AI will keep this stop when regenerating the day' : 'Pin this stop so AI keeps it during day rewrites'}
+            >
+              {isLocked ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+              <span className="hidden sm:inline">{isLocked ? 'Pinned' : 'Pin'}</span>
             </button>
           )}
 

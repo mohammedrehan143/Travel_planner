@@ -29,17 +29,43 @@ interface AuthContextType {
   loading: boolean;
   isDemoMode: boolean;
   isAuthenticated: boolean;
+  hasCloudSession: boolean;
   signInWithDemo: () => Promise<void>;
   signInWithEmail: (email: string, password: string) => Promise<{ error?: string }>;
   signUpWithDetails: (payload: SignUpPayload) => Promise<{ error?: string; message?: string }>;
   signOut: () => Promise<void>;
 }
 
+function getOrCreateDemoDeviceId(): string {
+  try {
+    const existing = localStorage.getItem('trippilot_demo_device_id');
+    if (existing) return existing;
+    const id =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `dev-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    localStorage.setItem('trippilot_demo_device_id', id);
+    return id;
+  } catch {
+    return 'shared-demo-device';
+  }
+}
+
+function isDemoUserRecord(user: User | null | undefined): boolean {
+  if (!user) return false;
+  return Boolean(
+    user.id.startsWith('demo-') ||
+    (user.user_metadata as any)?.is_demo === true ||
+    user.email?.endsWith('@trippilot-demo.com')
+  );
+}
+
 const createDemoProfile = (): UserProfile => {
   const now = new Date().toISOString();
   return {
     id: 'demo-local-user',
-    email: '',
+    email: 'demo@trippilot.ai',
+    full_name: 'Demo Traveler',
     preferred_currency: 'INR',
     terms_accepted: true,
     terms_accepted_at: now,
@@ -50,8 +76,9 @@ const createDemoProfile = (): UserProfile => {
 
 const createDemoUser = (profile: UserProfile): User => ({
   id: profile.id,
+  email: profile.email,
   app_metadata: {},
-  user_metadata: {},
+  user_metadata: { full_name: profile.full_name || 'Demo Traveler', is_demo: true },
   aud: 'authenticated',
   created_at: profile.created_at,
 } as unknown as User);
@@ -88,6 +115,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     // Listen for unrecoverable 401/expired-session events from TripPilotAPI
     const handleAuthExpired = () => {
       if (!isMounted) return;
+      if (localStorage.getItem('trippilot_demo_user') === 'true') {
+        // Keep demo users signed in seamlessly
+        applyDemoSession();
+        return;
+      }
       console.warn('[Auth] Session invalidated after 401/refresh failure; clearing local Supabase session.');
       localStorage.removeItem('trippilot_current_user_id');
       localStorage.removeItem('trippilot_demo_user');
@@ -114,8 +146,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           LocalStore.resetAll();
         }
 
+        const isDemoAccount = isDemoUserRecord(nextUser);
         localStorage.setItem('trippilot_current_user_id', nextUser.id);
-        localStorage.removeItem('trippilot_demo_user');
+        if (isDemoAccount) {
+          localStorage.setItem('trippilot_demo_user', 'true');
+        } else {
+          localStorage.removeItem('trippilot_demo_user');
+        }
 
         if (event === 'TOKEN_REFRESHED') {
           console.info('[Auth] Supabase session token refreshed.');
@@ -123,7 +160,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
         setSession(currentSession);
         setUser(nextUser);
-        setIsDemoMode(false);
+        setIsDemoMode(isDemoAccount);
         fetchProfile(nextUser.id);
         if (event === 'SIGNED_IN') {
           const nowIso = new Date().toISOString();
@@ -150,7 +187,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
 
     // Check if a real Supabase session exists first; otherwise restore demo state if requested
-    supabase.auth.getSession().then(({ data: { session: currentSession }, error }) => {
+    supabase.auth.getSession().then(async ({ data: { session: currentSession }, error }) => {
       if (!isMounted) return;
 
       if (error) {
@@ -158,21 +195,45 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       if (currentSession?.user && currentSession.access_token) {
-        localStorage.removeItem('trippilot_demo_user');
+        const isDemoAccount = isDemoUserRecord(currentSession.user);
+        if (isDemoAccount) {
+          localStorage.setItem('trippilot_demo_user', 'true');
+        } else {
+          localStorage.removeItem('trippilot_demo_user');
+        }
         localStorage.setItem('trippilot_current_user_id', currentSession.user.id);
         setSession(currentSession);
         setUser(currentSession.user);
-        setIsDemoMode(false);
+        setIsDemoMode(isDemoAccount);
         fetchProfile(currentSession.user.id);
       } else if (localStorage.getItem('trippilot_demo_user') === 'true') {
         applyDemoSession();
+        // Attempt transparent upgrade to a real Supabase demo session
+        try {
+          const resp = await fetch(`${API_URL}/api/auth/demo`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ deviceId: getOrCreateDemoDeviceId() }),
+          });
+          if (resp.ok && isMounted) {
+            const json = await resp.json();
+            if (json?.session?.access_token && json?.session?.refresh_token) {
+              await supabase.auth.setSession({
+                access_token: json.session.access_token,
+                refresh_token: json.session.refresh_token,
+              });
+            }
+          }
+        } catch {
+          // Stay cleanly in local demo fallback
+        }
       } else {
         setSession(null);
         setUser(null);
         setProfile(null);
         setIsDemoMode(false);
       }
-      setLoading(false);
+      if (isMounted) setLoading(false);
     });
 
     return () => {
@@ -200,9 +261,45 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const signInWithDemo = async () => {
     setLoading(true);
+    localStorage.setItem('trippilot_demo_user', 'true');
+
     if (isSupabaseConfigured) {
-      await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+      try {
+        await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+        const resp = await fetch(`${API_URL}/api/auth/demo`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ deviceId: getOrCreateDemoDeviceId() }),
+        });
+
+        if (resp.ok) {
+          const json = await resp.json();
+          if (json?.session?.access_token && json?.session?.refresh_token) {
+            const { data, error } = await supabase.auth.setSession({
+              access_token: json.session.access_token,
+              refresh_token: json.session.refresh_token,
+            });
+            if (!error && data?.session && data?.user) {
+              localStorage.setItem('trippilot_current_user_id', data.user.id);
+              localStorage.setItem('trippilot_demo_user', 'true');
+              setSession(data.session);
+              setUser(data.user);
+              if (json.profile) {
+                setProfile(json.profile as UserProfile);
+              } else {
+                await fetchProfile(data.user.id);
+              }
+              setIsDemoMode(true);
+              setLoading(false);
+              return;
+            }
+          }
+        }
+      } catch (err) {
+        console.warn('[Auth] Backend demo provisioning unavailable, using local demo session:', err);
+      }
     }
+
     applyDemoSession();
     setLoading(false);
   };
@@ -485,13 +582,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setIsDemoMode(false);
   };
 
-  const isAuthenticated = Boolean(
+  const hasCloudSession = Boolean(
     isSupabaseConfigured &&
-    !isDemoMode &&
     user &&
     !user.id.startsWith('demo-') &&
     session?.access_token
   );
+
+  // Demo account users have full access identically to signed-in users
+  const isAuthenticated = Boolean(user || isDemoMode);
 
   return (
     <AuthContext.Provider
@@ -502,6 +601,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         loading,
         isDemoMode,
         isAuthenticated,
+        hasCloudSession,
         signInWithDemo,
         signInWithEmail,
         signUpWithDetails,

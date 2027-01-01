@@ -1,4 +1,4 @@
-import { Trip, TripDay, Activity, AgentRun, TripCreateWizardInput, VenueTopic, PlacesSearchResponse, CuratedVenueItem, SubDomainHotelOption } from '../types';
+import { Trip, TripDay, Activity, AgentRun, TripCreateWizardInput, VenueTopic, PlacesSearchResponse, CuratedVenueItem, SubDomainHotelOption, DayRewritePreview, ItineraryVersionRecord } from '../types';
 import { supabase, isSupabaseConfigured, getSupabaseProjectRef, isConfiguredAnonKey } from './supabase';
 import { getAccurateFlightEstimate } from './flightPricing';
 import { AUTH_EXPIRED_EVENT } from '../context/AuthContext';
@@ -704,7 +704,7 @@ export const TripPilotAPI = {
   },
 
   /**
-   * Regenerate activities for a single day
+   * Regenerate activities for a single day (legacy direct-apply wrapper).
    */
   async regenerateDay(tripId: string, dayId: string, prompt?: string, dayNumber: number = 1): Promise<Activity[]> {
     const res = await authenticatedFetch(`/api/trips/${encodeURIComponent(tripId)}/regenerate-day`, {
@@ -719,7 +719,7 @@ export const TripPilotAPI = {
       const data = await res.json();
       if (data.day?.activities) {
         return data.day.activities.map((a: any, idx: number) => ({
-          id: `act-regen-${Date.now()}-${idx}`,
+          id: a.id || `act-regen-${Date.now()}-${idx}`,
           trip_id: tripId,
           trip_day_id: dayId,
           title: a.title,
@@ -737,6 +737,7 @@ export const TripPilotAPI = {
           booking_required: Boolean(a.bookingRequired),
           booking_status: a.bookingStatus || 'not_booked',
           notes: a.notes,
+          locked: Boolean(a.locked),
           order_index: idx,
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString(),
@@ -746,6 +747,192 @@ export const TripPilotAPI = {
 
     const err = await res.json().catch(() => ({}));
     throw new Error(err.message || err.error || 'Could not regenerate day itinerary.');
+  },
+
+  /**
+   * Preview a regenerated day schedule WITHOUT modifying stored data.
+   * Respects pinned/locked activities so only unlocked slots are replanned.
+   */
+  async previewRegenerateDay(options: {
+    trip: Trip;
+    day: TripDay;
+    currentActivities: Activity[];
+    lockedActivityIds: string[];
+    prompt?: string;
+    customPacing?: 'relaxed' | 'packed' | 'adventure' | 'cultural';
+  }): Promise<DayRewritePreview> {
+    const { trip, day, currentActivities, lockedActivityIds, prompt, customPacing } = options;
+    const lockedSet = new Set(lockedActivityIds);
+    const lockedActivities = currentActivities
+      .filter((a) => lockedSet.has(a.id))
+      .map((a) => ({
+        id: a.id,
+        title: a.title,
+        description: a.description || '',
+        category: a.category,
+        startTime: a.start_time,
+        endTime: a.end_time,
+        durationMinutes: a.duration_minutes,
+        locationName: a.location_name,
+        locationAddress: a.location_address,
+        latitude: a.latitude || trip.destination_lat || 0,
+        longitude: a.longitude || trip.destination_lng || 0,
+        estimatedCost: a.estimated_cost,
+        currency: a.currency || trip.currency,
+        bookingRequired: a.booking_required,
+        bookingStatus: a.booking_status,
+        notes: a.notes,
+        orderIndex: a.order_index,
+        locked: true,
+      }));
+
+    const res = await authenticatedFetch(`/api/trips/${encodeURIComponent(trip.id)}/regenerate-day`, {
+      method: 'POST',
+      body: JSON.stringify({
+        dayNumber: day.day_number,
+        focus: prompt || 'Alternative local highlights and dining',
+        customPacing,
+        preview: true,
+        lockedActivityIds,
+        lockedActivities,
+        trip: {
+          ...trip,
+          days: [
+            {
+              ...day,
+              activities: currentActivities.map((a) => ({
+                ...a,
+                locked: lockedSet.has(a.id),
+              })),
+            },
+          ],
+        },
+      }),
+    });
+
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.message || err.error || 'Could not generate preview for this day.');
+    }
+
+    const data = await res.json();
+    const rawProposed = data.proposedDay?.activities || data.day?.activities || [];
+    const proposedActivities: Activity[] = rawProposed.map((a: any, idx: number) => ({
+      id: a.id && isValidUUID(a.id) ? a.id : generateSafeUUID(),
+      trip_id: trip.id,
+      trip_day_id: day.id,
+      title: a.title,
+      description: a.description,
+      category: a.category || 'sightseeing',
+      start_time: a.startTime || a.start_time || '10:00',
+      end_time: a.endTime || a.end_time || '12:00',
+      duration_minutes: a.durationMinutes || a.duration_minutes || 120,
+      location_name: a.locationName || a.location_name || a.title,
+      location_address: a.locationAddress || a.location_address,
+      latitude: a.latitude,
+      longitude: a.longitude,
+      estimated_cost: Number(a.estimatedCost ?? a.estimated_cost ?? 0),
+      currency: a.currency || trip.currency,
+      booking_required: Boolean(a.bookingRequired ?? a.booking_required),
+      booking_status: a.bookingStatus || a.booking_status || 'not_booked',
+      notes: a.notes,
+      locked: Boolean(a.locked),
+      order_index: idx,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    }));
+
+    return {
+      dayNumber: day.day_number,
+      previousActivities: currentActivities,
+      proposedActivities,
+      keptCount: data.diff?.kept?.length ?? proposedActivities.filter((a) => a.locked).length,
+      removedCount: data.diff?.removed?.length ?? Math.max(0, currentActivities.length - lockedActivityIds.length),
+      addedCount: data.diff?.added?.length ?? proposedActivities.filter((a) => !a.locked).length,
+      theme: data.proposedDay?.theme || data.day?.theme,
+      summary: data.proposedDay?.summary || data.day?.summary,
+      validation: data.validation
+        ? {
+            isValid: Boolean(data.validation.isValid),
+            errorCount: Number(data.validation.errorCount || 0),
+            warningCount: Number(data.validation.warningCount || 0),
+          }
+        : undefined,
+    };
+  },
+
+  /**
+   * List saved itinerary snapshots for a trip / day.
+   */
+  async listItineraryVersions(tripId: string, dayNumber?: number): Promise<ItineraryVersionRecord[]> {
+    const query = dayNumber ? `?dayNumber=${encodeURIComponent(String(dayNumber))}` : '';
+    const res = await authenticatedFetch(`/api/trips/${encodeURIComponent(tripId)}/versions${query}`, {
+      method: 'GET',
+    });
+    if (!res.ok) {
+      return [];
+    }
+    const data = await res.json();
+    return Array.isArray(data.versions) ? data.versions : [];
+  },
+
+  /**
+   * Save a snapshot of a trip day before applying a rewrite.
+   */
+  async saveItineraryVersion(options: {
+    tripId: string;
+    tripDayId?: string;
+    dayNumber: number;
+    reason: string;
+    activities: Activity[];
+    theme?: string;
+    summary?: string;
+    date?: string;
+  }): Promise<ItineraryVersionRecord | null> {
+    const res = await authenticatedFetch(`/api/trips/${encodeURIComponent(options.tripId)}/versions`, {
+      method: 'POST',
+      body: JSON.stringify({
+        tripDayId: options.tripDayId,
+        dayNumber: options.dayNumber,
+        reason: options.reason,
+        snapshot: {
+          theme: options.theme,
+          summary: options.summary,
+          date: options.date,
+          activities: options.activities,
+        },
+      }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data.version || null;
+  },
+
+  /**
+   * Restore a previous snapshot (saves current state as backup before restoring).
+   */
+  async restoreItineraryVersion(options: {
+    tripId: string;
+    versionId: string;
+    currentSnapshot?: {
+      theme?: string;
+      summary?: string;
+      date?: string;
+      activities: Activity[];
+    };
+  }): Promise<{ restoredVersion: ItineraryVersionRecord; backupVersion?: ItineraryVersionRecord | null }> {
+    const res = await authenticatedFetch(
+      `/api/trips/${encodeURIComponent(options.tripId)}/versions/${encodeURIComponent(options.versionId)}/restore`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ currentSnapshot: options.currentSnapshot }),
+      }
+    );
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.message || err.error || 'Could not restore snapshot.');
+    }
+    return await res.json();
   },
 
   /**

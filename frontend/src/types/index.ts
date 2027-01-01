@@ -159,8 +159,43 @@ export interface Activity {
   booking_status: BookingStatus;
   notes?: string;
   order_index: number;
+  locked?: boolean;
   created_at: string;
   updated_at: string;
+}
+
+export interface ItineraryVersionRecord {
+  id: string;
+  tripId: string;
+  tripDayId?: string | null;
+  dayNumber: number;
+  versionNumber: number;
+  reason: string;
+  snapshot: {
+    theme?: string;
+    summary?: string;
+    date?: string;
+    activities: Activity[];
+    dayEstimatedCost?: number;
+  };
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface DayRewritePreview {
+  dayNumber: number;
+  previousActivities: Activity[];
+  proposedActivities: Activity[];
+  keptCount: number;
+  removedCount: number;
+  addedCount: number;
+  theme?: string;
+  summary?: string;
+  validation?: {
+    isValid: boolean;
+    errorCount: number;
+    warningCount: number;
+  };
 }
 
 export interface SubDomainHotelOption {

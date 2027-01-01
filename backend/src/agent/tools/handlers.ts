@@ -232,6 +232,9 @@ export class ToolHandlers {
     interests: string[];
     totalBudget: number;
     currency: string;
+    prefetchedPlaces?: any[];
+    prefetchedWeather?: any[];
+    prefetchedBudget?: BudgetBreakdown;
   }): Promise<CompleteItinerary> {
     const coords = await PlacesAdapter.getDestinationCoordinates(params.destination);
     const curatedVenuesByTopic = await PlacesAdapter.getCuratedVenuesByTopic(params.destination, 12);
@@ -239,7 +242,7 @@ export class ToolHandlers {
     const lodging = nights > 0
       ? await AccommodationAdapter.searchLodging(params.destination, nights, params.travelStyle, params.currency)
       : [];
-    const budget = await this.estimateTripBudget({
+    const budget = params.prefetchedBudget || await this.estimateTripBudget({
       destination: params.destination,
       durationDays: params.durationDays,
       travelerCount: params.travelerCount,
@@ -313,8 +316,12 @@ export class ToolHandlers {
       console.warn('Gemini itinerary generation fallback to heuristic places adapter:', err);
     }
 
-    const { places } = await PlacesAdapter.searchPlaces('attractions', params.destination, undefined, 20);
-    const { forecast } = await WeatherAdapter.getForecast(params.destination, params.startDate, params.endDate, coords.lat, coords.lng);
+    const places = Array.isArray(params.prefetchedPlaces) && params.prefetchedPlaces.length > 0
+      ? params.prefetchedPlaces
+      : (await PlacesAdapter.searchPlaces('attractions', params.destination, undefined, 20)).places;
+    const forecast = Array.isArray(params.prefetchedWeather) && params.prefetchedWeather.length > 0
+      ? params.prefetchedWeather
+      : (await WeatherAdapter.getForecast(params.destination, params.startDate, params.endDate, coords.lat, coords.lng)).forecast;
 
     const currUpper = (params.currency || 'USD').toUpperCase();
     let currencyRate = 1.0;
@@ -988,6 +995,7 @@ export class ToolHandlers {
           .single();
 
         if (dayData && !dayError) {
+          day.id = dayData.id;
           const activitiesToInsert = day.activities.map((a, idx) => {
             const extraNotes = [
               a.speciality ? `Speciality: ${a.speciality}` : '',
@@ -1017,7 +1025,16 @@ export class ToolHandlers {
             };
           });
 
-          await (supabase.from('activities') as any).insert(activitiesToInsert as any);
+          const { data: insertedActs } = await (supabase.from('activities') as any)
+            .insert(activitiesToInsert as any)
+            .select('id, order_index');
+          if (Array.isArray(insertedActs)) {
+            insertedActs.forEach((row: any, idx: number) => {
+              if (day.activities[idx] && row?.id) {
+                day.activities[idx].id = row.id;
+              }
+            });
+          }
         }
       }
 

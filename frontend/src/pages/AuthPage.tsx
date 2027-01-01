@@ -126,27 +126,28 @@ export const AuthPage: React.FC = () => {
           </p>
         </div>
 
-        {/* Development demo entry */}
+        {/* Instant demo account entry */}
         <div className="p-4 rounded-2xl bg-white border border-[#E5E7EB] shadow-sm space-y-2.5">
           <div className="flex items-center justify-between text-xs font-bold text-[#171717]">
             <div className="flex items-center gap-1.5">
               <Sparkles className="w-4 h-4 text-[#1E60FF]" />
-              <span>Development Demo Mode</span>
+              <span>Instant Demo Account</span>
             </div>
-            <span className="text-[10px] bg-[#F3F4F6] text-[#525252] font-semibold px-2 py-0.5 rounded-full border border-[#E5E7EB]">
-              Local only
+            <span className="text-[10px] bg-blue-50 text-[#1E60FF] font-semibold px-2 py-0.5 rounded-full border border-blue-200">
+              Full Access
             </span>
           </div>
           <p className="text-[11px] text-[#525252] leading-normal">
-            Explore sample itineraries. Demo activity stays in this browser and is not saved to Supabase.
+            Use TripPilot AI immediately with full AI trip planning, voice & chat assistant, and itinerary features — no sign-up required.
           </p>
           <div className="pt-1">
             <button
               type="button"
+              disabled={isLoading}
               onClick={handleDemoSignIn}
-              className="px-3.5 py-2 rounded-xl bg-[#F3F4F6] hover:bg-[#171717] hover:text-white border border-[#E5E7EB] text-[#171717] font-bold text-xs transition-all shadow-sm flex items-center justify-between w-full group"
+              className="px-3.5 py-2 rounded-xl bg-[#F3F4F6] hover:bg-[#171717] hover:text-white border border-[#E5E7EB] text-[#171717] font-bold text-xs transition-all shadow-sm flex items-center justify-between w-full group disabled:opacity-60"
             >
-              <span>Explore demo account</span>
+              <span>{isLoading ? 'Entering demo account...' : 'Explore demo account'}</span>
               <ArrowRight className="w-3.5 h-3.5 opacity-60 group-hover:opacity-100" />
             </button>
           </div>

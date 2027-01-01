@@ -45,4 +45,15 @@ router.post(
   AuthController.lookupIdentifier
 );
 
+// POST /api/auth/demo
+router.post(
+  '/demo',
+  validateBody(
+    z.object({
+      deviceId: z.string().trim().max(128).optional()
+    })
+  ),
+  AuthController.demoSession
+);
+
 export default router;

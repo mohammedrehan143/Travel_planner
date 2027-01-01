@@ -4,7 +4,10 @@ import {
   AgentLogEntry,
   ValidationReport,
   ModifyItineraryRequest,
-  RegenerateDayRequest
+  RegenerateDayRequest,
+  PlannedActivity,
+  PlannedDay,
+  DayRewriteDiff
 } from '../types/trip.types.js';
 import { executeAgentTool } from './tools/index.js';
 import { AgentRunService } from '../services/agentRun.service.js';
@@ -130,7 +133,10 @@ export class AgentOrchestrator {
         travelStyle,
         interests,
         totalBudget: budget,
-        currency
+        currency,
+        prefetchedPlaces: placesResult.places || [],
+        prefetchedWeather: weatherResult.forecast || [],
+        prefetchedBudget: budgetResult && !budgetResult.error ? budgetResult : undefined
       });
 
       // -------------------------------------------------------------
@@ -148,22 +154,32 @@ export class AgentOrchestrator {
       // Step 8: Revise itinerary if validation identifies problems
       // -------------------------------------------------------------
       if (!validation.isValid || validation.warningCount > 0) {
-        await logStep('revise', `Resolving ${validation.errorCount} errors and ${validation.warningCount} warnings in schedule.`, 88);
+        const appliedAdjustments: string[] = [];
 
-        // Auto-fix time overlaps or invalid end times
+        // Auto-fix time overlaps or invalid end times and log each adjustment transparently
         itinerary.days.forEach(day => {
           day.activities.forEach((act, idx) => {
             if (idx > 0) {
               const prev = day.activities[idx - 1];
               // Ensure sequential timing
               if (prev && act.startTime <= prev.endTime) {
+                const oldSlot = `${act.startTime}-${act.endTime}`;
                 const prevHour = parseInt(prev.endTime.split(':')[0] || '12', 10);
                 act.startTime = `${(prevHour + 1).toString().padStart(2, '0')}:00`;
                 act.endTime = `${(prevHour + 2).toString().padStart(2, '0')}:30`;
+                appliedAdjustments.push(`Day ${day.dayNumber}: shifted "${act.title}" from ${oldSlot} to ${act.startTime}-${act.endTime}`);
               }
             }
           });
         });
+
+        await logStep(
+          'revise',
+          appliedAdjustments.length > 0
+            ? `Resolved ${validation.errorCount} errors and ${validation.warningCount} warnings (${appliedAdjustments.length} time shift(s): ${appliedAdjustments.join('; ')}).`
+            : `Reviewed ${validation.errorCount} errors and ${validation.warningCount} warnings in schedule.`,
+          88
+        );
 
         // Re-run validation
         validation = await executeAgentTool('validate_itinerary', {
@@ -297,36 +313,97 @@ export class AgentOrchestrator {
 
   /**
    * Regenerates a single day with new pacing or themes.
+   * Preserves locked/pinned activities and returns a full before/after diff without mutating the source itinerary.
    */
   static async regenerateDay(
     itinerary: CompleteItinerary,
     request: RegenerateDayRequest
-  ): Promise<{ regeneratedDay: any; validation: ValidationReport }> {
-    const targetDay = itinerary.days.find(d => d.dayNumber === request.dayNumber);
-    if (!targetDay) {
+  ): Promise<{ previousDay: PlannedDay; regeneratedDay: PlannedDay; diff: DayRewriteDiff; validation: ValidationReport }> {
+    const sourceDay = itinerary.days.find(d => d.dayNumber === request.dayNumber);
+    if (!sourceDay) {
       throw new Error(`Day ${request.dayNumber} not found in this itinerary.`);
     }
 
+    // Clone previous day so preview mode never mutates the caller's itinerary
+    const previousDay: PlannedDay = {
+      ...sourceDay,
+      activities: (sourceDay.activities || []).map(a => ({ ...a }))
+    };
+
+    const lockedIdSet = new Set(request.lockedActivityIds || []);
+    const lockedFromDay: PlannedActivity[] = previousDay.activities
+      .filter(a => Boolean(a.locked) || (a.id && lockedIdSet.has(a.id)))
+      .map(a => ({ ...a, locked: true }));
+
+    // Also include explicit lockedActivities if caller provided them without matching IDs
+    const seenLockedKeys = new Set(
+      lockedFromDay.map(a => a.id || `${a.title.toLowerCase()}|${a.startTime}`)
+    );
+    for (const extra of request.lockedActivities || []) {
+      const key = extra.id || `${(extra.title || '').toLowerCase()}|${extra.startTime || ''}`;
+      if (!seenLockedKeys.has(key)) {
+        seenLockedKeys.add(key);
+        lockedFromDay.push({ ...extra, locked: true });
+      }
+    }
+
     const pacing = request.customPacing || 'balanced';
+    const targetCount = pacing === 'relaxed' ? 2 : 4;
     const coords = itinerary.destinationCoordinates;
     const { places } = await executeAgentTool('search_places', {
       query: (request.specificInterests || ['culture', 'nature']).join(' '),
       destination: itinerary.destination,
-      limit: 6
+      limit: Math.max(8, targetCount + 4)
     });
 
-    const dayPlaces = places.slice(0, pacing === 'relaxed' ? 2 : 4);
+    const lockedTitles = new Set(lockedFromDay.map(a => a.title.toLowerCase().trim()));
+    const availableSlots = Math.max(0, targetCount - lockedFromDay.length);
+    const candidatePlaces = (places || []).filter(
+      (p: any) => p?.name && !lockedTitles.has(String(p.name).toLowerCase().trim())
+    );
+    const newPlaces = candidatePlaces.slice(0, availableSlots);
 
-    targetDay.theme = `${pacing.charAt(0).toUpperCase() + pacing.slice(1)} Explorer Edition`;
-    targetDay.summary = `Refreshed schedule featuring alternative landmarks and curated stops.`;
-    targetDay.activities = dayPlaces.map((p: any, idx: number) => {
-      const startH = 9 + idx * 3;
+    // Helper for overlap check (minutes since midnight)
+    const toMins = (t: string) => {
+      const [h, m] = String(t || '09:00').split(':').map(Number);
+      return (h || 0) * 60 + (m || 0);
+    };
+    const fromMins = (m: number) => {
+      const clamped = Math.min(23 * 60 + 30, Math.max(0, m));
+      return `${Math.floor(clamped / 60).toString().padStart(2, '0')}:${(clamped % 60).toString().padStart(2, '0')}`;
+    };
+
+    const occupiedRanges = lockedFromDay.map(a => ({
+      start: toMins(a.startTime),
+      end: toMins(a.endTime)
+    }));
+
+    const pickFreeSlot = (preferredStart: number, duration: number) => {
+      let start = preferredStart;
+      let attempts = 0;
+      while (attempts < 10) {
+        const end = start + duration;
+        const conflict = occupiedRanges.find(r => start < r.end && end > r.start);
+        if (!conflict) {
+          occupiedRanges.push({ start, end });
+          return { startTime: fromMins(start), endTime: fromMins(end) };
+        }
+        start = conflict.end + 30;
+        attempts++;
+      }
+      const fallbackStart = Math.max(9 * 60, ...occupiedRanges.map(r => r.end + 30));
+      occupiedRanges.push({ start: fallbackStart, end: fallbackStart + duration });
+      return { startTime: fromMins(fallbackStart), endTime: fromMins(fallbackStart + duration) };
+    };
+
+    const addedActivities: PlannedActivity[] = newPlaces.map((p: any, idx: number) => {
+      const slot = pickFreeSlot((9 + idx * 3) * 60, 120);
       return {
         title: p.name,
-        description: p.description,
+        description: p.description || `Curated stop in ${itinerary.destination}.`,
         category: p.category || 'cultural',
-        startTime: `${startH.toString().padStart(2, '0')}:00`,
-        endTime: `${(startH + 2).toString().padStart(2, '0')}:00`,
+        startTime: slot.startTime,
+        endTime: slot.endTime,
         durationMinutes: 120,
         locationName: p.name,
         locationAddress: p.address,
@@ -336,18 +413,58 @@ export class AgentOrchestrator {
         currency: itinerary.currency,
         bookingRequired: false,
         bookingStatus: 'not_booked',
-        orderIndex: idx + 1
+        orderIndex: idx,
+        locked: false
       };
     });
 
-    const validation = ItineraryValidator.validate(
-      itinerary.days,
-      itinerary.totalBudget,
-      itinerary.budgetBreakdown.estimatedTotalCost
+    const combinedActivities = [...lockedFromDay, ...addedActivities]
+      .sort((a, b) => toMins(a.startTime) - toMins(b.startTime))
+      .map((a, idx) => ({ ...a, orderIndex: idx + 1 }));
+
+    const removedActivities = previousDay.activities.filter(
+      a => !lockedFromDay.some(l => (a.id && l.id && a.id === l.id) || (l.title === a.title && l.startTime === a.startTime))
     );
 
+    const dayEstimatedCost = combinedActivities.reduce((sum, a) => sum + (a.estimatedCost || 0), 0);
+
+    const regeneratedDay: PlannedDay = {
+      ...previousDay,
+      theme: `${pacing.charAt(0).toUpperCase() + pacing.slice(1)} Explorer Edition`,
+      summary: lockedFromDay.length > 0
+        ? `Refreshed schedule preserving ${lockedFromDay.length} locked stop(s) and suggesting ${addedActivities.length} new stop(s).`
+        : `Refreshed schedule featuring alternative landmarks and curated stops.`,
+      activities: combinedActivities,
+      dayEstimatedCost
+    };
+
+    const validationDays = itinerary.days.map(d =>
+      d.dayNumber === request.dayNumber ? regeneratedDay : d
+    );
+    const totalEstimatedCost = validationDays.reduce(
+      (sum, d) => sum + d.activities.reduce((s, a) => s + (a.estimatedCost || 0), 0),
+      0
+    );
+
+    const validation = ItineraryValidator.validate(
+      validationDays,
+      itinerary.totalBudget,
+      totalEstimatedCost
+    );
+
+    // Only mutate caller's itinerary object if not running in preview-only mode
+    if (!request.preview) {
+      Object.assign(sourceDay, regeneratedDay);
+    }
+
     return {
-      regeneratedDay: targetDay,
+      previousDay,
+      regeneratedDay,
+      diff: {
+        kept: lockedFromDay,
+        removed: removedActivities,
+        added: addedActivities
+      },
       validation
     };
   }

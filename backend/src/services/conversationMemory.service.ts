@@ -335,8 +335,8 @@ export class ConversationMemoryService {
       session.title = cleanTitle.length > 0 ? cleanTitle : 'Trip Discussion';
     }
 
-    // Summarize older messages if thread exceeds 14 messages
-    if (session.messages.length > 14) {
+    // Summarize older messages if thread exceeds 16 messages
+    if (session.messages.length > 16) {
       this.maintainRollingSummary(session);
     }
 
@@ -410,7 +410,7 @@ export class ConversationMemoryService {
    * Summarizes older messages into rolling conversation summary to protect token window.
    */
   private static maintainRollingSummary(session: ConversationSession) {
-    const olderSlice = session.messages.slice(0, session.messages.length - 8);
+    const olderSlice = session.messages.slice(0, Math.max(0, session.messages.length - 10));
     const summaryLines: string[] = [];
 
     if (session.tripMemory.destination) {
@@ -419,14 +419,23 @@ export class ConversationMemoryService {
     if (session.tripMemory.budget) {
       summaryLines.push(`Budget: ${session.tripMemory.currency || 'INR'} ${session.tripMemory.budget}.`);
     }
+    if (session.tripMemory.travelStyle) {
+      summaryLines.push(`Style: ${session.tripMemory.travelStyle}.`);
+    }
+    if (session.tripMemory.dietaryPreference) {
+      summaryLines.push(`Dietary: ${session.tripMemory.dietaryPreference}.`);
+    }
 
     for (const msg of olderSlice) {
+      const snippet = msg.content.replace(/\s+/g, ' ').trim().slice(0, 160);
       if (msg.role === 'user') {
-        summaryLines.push(`User asked: "${msg.content.slice(0, 80)}"`);
+        summaryLines.push(`User: "${snippet}"`);
+      } else if (snippet.length > 0) {
+        summaryLines.push(`Assistant: "${snippet}"`);
       }
     }
 
-    session.summary = summaryLines.slice(-6).join(' ');
+    session.summary = summaryLines.slice(-10).join(' | ');
   }
 
   /**
@@ -512,7 +521,7 @@ export class ConversationMemoryService {
   static buildContextPayload(
     session: ConversationSession,
     userPrompt: string,
-    historyWindowSize = 6
+    historyWindowSize = 12
   ): {
     resolvedPrompt: string;
     context: Record<string, unknown>;
@@ -531,11 +540,21 @@ export class ConversationMemoryService {
       this.maintainRollingSummary(session);
     }
 
-    // Active itinerary summary
+    // Rich active itinerary summary preserving timings, costs, locks, and bookings
     let itineraryBrief = '';
     if (session.tripMemory.activeItinerary?.days) {
       itineraryBrief = session.tripMemory.activeItinerary.days.map((d: any) => {
-        const acts = (d.activities || []).map((a: any) => a.title).join(', ');
+        const acts = (d.activities || []).map((a: any) => {
+          const time = a.startTime || a.start_time ? `${a.startTime || a.start_time}-${a.endTime || a.end_time || ''}` : '';
+          const cost = typeof (a.estimatedCost ?? a.estimated_cost) === 'number'
+            ? ` ${a.currency || session.tripMemory.currency || ''}${a.estimatedCost ?? a.estimated_cost}`
+            : '';
+          const flags = [
+            a.locked ? 'LOCKED' : '',
+            (a.bookingStatus || a.booking_status) === 'booked' ? 'BOOKED' : ''
+          ].filter(Boolean).join(',');
+          return `${a.title}${time ? ` (${time}${cost}${flags ? `, ${flags}` : ''})` : ''}`;
+        }).join(', ');
         return `Day ${d.dayNumber || d.day_number}: ${d.theme || ''} [${acts}]`;
       }).join(' | ');
     }

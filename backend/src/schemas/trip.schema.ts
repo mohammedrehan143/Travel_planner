@@ -72,7 +72,26 @@ export const modifyTripSchema = z.object({
 export const regenerateDaySchema = z.object({
   dayNumber: z.number().int().min(1).optional(),
   customPacing: z.enum(['relaxed', 'packed', 'adventure', 'cultural']).optional(),
-  specificInterests: z.array(z.string()).optional()
+  specificInterests: z.array(z.string()).optional(),
+  focus: z.string().max(500).optional(),
+  lockedActivityIds: z.array(z.string()).max(30).optional(),
+  lockedActivities: z.array(z.record(z.any())).max(30).optional(),
+  preview: z.boolean().optional(),
+  reason: z.string().max(200).optional(),
+  trip: z.record(z.any()).optional()
+});
+
+export const createVersionSchema = z.object({
+  tripDayId: z.string().optional(),
+  dayNumber: z.number().int().min(1).default(1),
+  reason: z.string().max(200).default('Manual snapshot before rewrite'),
+  snapshot: z.object({
+    theme: z.string().optional(),
+    summary: z.string().optional(),
+    date: z.string().optional(),
+    activities: z.array(z.record(z.any())),
+    dayEstimatedCost: z.number().optional()
+  })
 });
 
 export const updateTripSchema = z.object({

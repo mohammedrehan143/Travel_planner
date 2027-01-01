@@ -142,6 +142,7 @@ export interface PlannedActivity {
   bookingStatus?: BookingStatus;
   notes?: string;
   orderIndex: number;
+  locked?: boolean;
   travelFromPrevious?: {
     mode: 'walking' | 'transit' | 'driving';
     durationMinutes: number;
@@ -150,6 +151,7 @@ export interface PlannedActivity {
 }
 
 export interface PlannedDay {
+  id?: string;
   dayNumber: number;
   date: string;
   theme: string;
@@ -243,6 +245,33 @@ export interface RegenerateDayRequest {
   dayNumber: number;
   customPacing?: 'relaxed' | 'packed' | 'adventure' | 'cultural';
   specificInterests?: string[];
+  lockedActivityIds?: string[];
+  lockedActivities?: PlannedActivity[];
+  preview?: boolean;
+}
+
+export interface DayRewriteDiff {
+  kept: PlannedActivity[];
+  removed: PlannedActivity[];
+  added: PlannedActivity[];
+}
+
+export interface ItineraryVersionRecord {
+  id: string;
+  tripId: string;
+  tripDayId?: string | null;
+  dayNumber: number;
+  versionNumber: number;
+  reason: string;
+  snapshot: {
+    theme?: string;
+    summary?: string;
+    date?: string;
+    activities: PlannedActivity[];
+    dayEstimatedCost?: number;
+  };
+  createdBy: string;
+  createdAt: string;
 }
 
 export interface FullTripDetails extends TripRow {

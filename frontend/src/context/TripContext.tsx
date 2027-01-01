@@ -8,7 +8,9 @@ import {
   TripCollaborator,
   SavedPlace,
   ChecklistItem,
-  TripCreateWizardInput
+  TripCreateWizardInput,
+  DayRewritePreview,
+  ItineraryVersionRecord
 } from '../types';
 import { LocalStore } from '../lib/storage';
 import { TripPilotAPI, isValidUUID, generateSafeUUID } from '../lib/api';
@@ -46,6 +48,10 @@ interface TripContextType {
   deleteActivity: (dayId: string, activityId: string) => Promise<void>;
   reorderActivities: (dayId: string, orderedActivities: Activity[]) => Promise<void>;
   regenerateDay: (dayId: string, prompt?: string, dayNumber?: number) => Promise<void>;
+  previewRegenerateDay: (dayId: string, lockedActivityIds: string[], prompt?: string, customPacing?: 'relaxed' | 'packed' | 'adventure' | 'cultural') => Promise<DayRewritePreview>;
+  applyDayRewrite: (dayId: string, proposedActivities: Activity[], reason?: string, theme?: string, summary?: string) => Promise<ItineraryVersionRecord | null>;
+  listDayVersions: (tripId: string, dayNumber: number) => Promise<ItineraryVersionRecord[]>;
+  restoreDayVersion: (tripId: string, dayId: string, dayNumber: number, version: ItineraryVersionRecord) => Promise<ItineraryVersionRecord | null>;
   addExpense: (expense: Omit<TripExpense, 'id' | 'created_at'>) => Promise<void>;
   deleteExpense: (expenseId: string) => Promise<void>;
   addCollaborator: (email: string, role: 'viewer' | 'editor') => Promise<void>;
@@ -707,21 +713,215 @@ export const TripProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
+  const getVersionStorageKey = (tripId: string, dayNumber: number) =>
+    `trippilot_day_versions_${user?.id || 'anon'}_${tripId}_d${dayNumber}`;
+
+  const saveLocalVersion = (version: ItineraryVersionRecord) => {
+    try {
+      const key = getVersionStorageKey(version.tripId, version.dayNumber);
+      const raw = localStorage.getItem(key);
+      const existing: ItineraryVersionRecord[] = raw ? JSON.parse(raw) : [];
+      const next = [version, ...existing.filter((v) => v.id !== version.id)].slice(0, 20);
+      localStorage.setItem(key, JSON.stringify(next));
+    } catch {
+      // Ignore storage quota issues
+    }
+  };
+
+  const replaceDayActivitiesInCloud = async (tripId: string, dayId: string, nextActs: Activity[]) => {
+    if (!(isSupabaseConfigured && isAuthenticated && user && !user.id.startsWith('demo-') && !isDemoMode)) {
+      return;
+    }
+    // Delete previous rows first so reloading never mixes old and rewritten schedules
+    await supabase.from('activities').delete().eq('trip_day_id', dayId);
+    if (nextActs.length > 0) {
+      const payloads = nextActs.map((act, idx) => sanitizeActivityForDb(act, tripId, dayId, idx));
+      await supabase.from('activities').upsert(payloads);
+    }
+  };
+
+  const previewRegenerateDay = async (
+    dayId: string,
+    lockedActivityIds: string[],
+    prompt?: string,
+    customPacing?: 'relaxed' | 'packed' | 'adventure' | 'cultural'
+  ): Promise<DayRewritePreview> => {
+    if (!activeTrip) {
+      throw new Error('No active trip selected.');
+    }
+    const day = tripDays[activeTrip.id]?.find((d) => d.id === dayId);
+    if (!day) {
+      throw new Error('Day not found in this trip.');
+    }
+    const currentActivities = activities[dayId] || [];
+    return await TripPilotAPI.previewRegenerateDay({
+      trip: activeTrip,
+      day,
+      currentActivities,
+      lockedActivityIds,
+      prompt,
+      customPacing,
+    });
+  };
+
+  const applyDayRewrite = async (
+    dayId: string,
+    proposedActivities: Activity[],
+    reason = 'Saved before applying regenerated plan',
+    theme?: string,
+    summary?: string
+  ): Promise<ItineraryVersionRecord | null> => {
+    if (!activeTrip) return null;
+    const day = tripDays[activeTrip.id]?.find((d) => d.id === dayId);
+    const dayNumber = day?.day_number || 1;
+    const previousActs = activities[dayId] || [];
+
+    // 1. Always save snapshot of previous day BEFORE overwriting
+    let savedVersion: ItineraryVersionRecord | null = null;
+    if (previousActs.length > 0) {
+      const localExisting = (() => {
+        try {
+          const raw = localStorage.getItem(getVersionStorageKey(activeTrip.id, dayNumber));
+          return raw ? (JSON.parse(raw) as ItineraryVersionRecord[]) : [];
+        } catch {
+          return [];
+        }
+      })();
+      const fallbackVersion: ItineraryVersionRecord = {
+        id: generateSafeUUID(),
+        tripId: activeTrip.id,
+        tripDayId: dayId,
+        dayNumber,
+        versionNumber: localExisting.reduce((m, v) => Math.max(m, v.versionNumber), 0) + 1,
+        reason,
+        snapshot: {
+          theme: day?.theme,
+          summary: day?.summary,
+          date: day?.date,
+          activities: previousActs,
+        },
+        createdBy: user?.id || 'local',
+        createdAt: new Date().toISOString(),
+      };
+
+      if (isAuthenticated && !isDemoMode) {
+        savedVersion = await TripPilotAPI.saveItineraryVersion({
+          tripId: activeTrip.id,
+          tripDayId: dayId,
+          dayNumber,
+          reason,
+          activities: previousActs,
+          theme: day?.theme,
+          summary: day?.summary,
+          date: day?.date,
+        }).catch(() => null);
+      }
+
+      savedVersion = savedVersion || fallbackVersion;
+      saveLocalVersion(savedVersion);
+    }
+
+    // 2. Replace activities cleanly (re-indexed with fresh IDs if needed)
+    const cleanNextActs = proposedActivities.map((a, idx) => ({
+      ...a,
+      id: isValidUUID(a.id) ? a.id : generateSafeUUID(),
+      trip_id: activeTrip.id,
+      trip_day_id: dayId,
+      order_index: idx,
+      updated_at: new Date().toISOString(),
+    }));
+
+    const updatedActs = { ...activities, [dayId]: cleanNextActs };
+    setActivities(updatedActs);
+    LocalStore.saveActivities(updatedActs, user?.id);
+
+    if (day && (theme || summary)) {
+      const updatedDays = {
+        ...tripDays,
+        [activeTrip.id]: (tripDays[activeTrip.id] || []).map((d) =>
+          d.id === dayId ? { ...d, ...(theme ? { theme } : {}), ...(summary ? { summary } : {}) } : d
+        ),
+      };
+      setTripDays(updatedDays);
+      LocalStore.saveTripDays(updatedDays, user?.id);
+    }
+
+    await replaceDayActivitiesInCloud(activeTrip.id, dayId, cleanNextActs);
+    return savedVersion;
+  };
+
+  const listDayVersions = async (tripId: string, dayNumber: number): Promise<ItineraryVersionRecord[]> => {
+    let localVersions: ItineraryVersionRecord[] = [];
+    try {
+      const raw = localStorage.getItem(getVersionStorageKey(tripId, dayNumber));
+      if (raw) localVersions = JSON.parse(raw);
+    } catch {
+      localVersions = [];
+    }
+
+    let remoteVersions: ItineraryVersionRecord[] = [];
+    if (isAuthenticated && !isDemoMode) {
+      remoteVersions = await TripPilotAPI.listItineraryVersions(tripId, dayNumber).catch(() => []);
+    }
+
+    const byId = new Map<string, ItineraryVersionRecord>();
+    for (const v of [...remoteVersions, ...localVersions]) {
+      if (v && v.id && !byId.has(v.id)) {
+        byId.set(v.id, v);
+      }
+    }
+    return Array.from(byId.values()).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+  };
+
+  const restoreDayVersion = async (
+    tripId: string,
+    dayId: string,
+    dayNumber: number,
+    version: ItineraryVersionRecord
+  ): Promise<ItineraryVersionRecord | null> => {
+    const rawActs = (version.snapshot?.activities || []) as any[];
+    const restoredActs: Activity[] = rawActs.map((a: any, idx: number) => ({
+      id: isValidUUID(a.id) ? a.id : generateSafeUUID(),
+      trip_id: tripId,
+      trip_day_id: dayId,
+      title: a.title || 'Activity',
+      description: a.description || '',
+      category: a.category || 'sightseeing',
+      start_time: a.start_time || a.startTime || '09:00',
+      end_time: a.end_time || a.endTime || '10:30',
+      duration_minutes: Number(a.duration_minutes ?? a.durationMinutes ?? 90),
+      location_name: a.location_name || a.locationName || a.title || '',
+      location_address: a.location_address || a.locationAddress,
+      latitude: a.latitude,
+      longitude: a.longitude,
+      estimated_cost: Number(a.estimated_cost ?? a.estimatedCost ?? 0),
+      currency: a.currency || activeTrip?.currency || 'INR',
+      booking_required: Boolean(a.booking_required ?? a.bookingRequired),
+      booking_status: a.booking_status || a.bookingStatus || 'not_booked',
+      notes: a.notes,
+      locked: Boolean(a.locked),
+      order_index: idx,
+      created_at: a.created_at || new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    }));
+
+    return await applyDayRewrite(
+      dayId,
+      restoredActs,
+      `Backup before restoring v${version.versionNumber}`,
+      version.snapshot?.theme,
+      version.snapshot?.summary
+    );
+  };
+
   const regenerateDay = async (dayId: string, prompt?: string, dayNumber?: number) => {
     if (!activeTrip) return;
     const resolvedDayNumber =
       dayNumber || tripDays[activeTrip.id]?.find((d) => d.id === dayId)?.day_number || 1;
     const newActs = await TripPilotAPI.regenerateDay(activeTrip.id, dayId, prompt, resolvedDayNumber);
-    const updated = { ...activities, [dayId]: newActs };
-    setActivities(updated);
-    LocalStore.saveActivities(updated, user?.id);
-
-    if (isSupabaseConfigured && isAuthenticated && user && !user.id.startsWith('demo-') && !isDemoMode) {
-      for (let idx = 0; idx < newActs.length; idx++) {
-        const actPayload = sanitizeActivityForDb(newActs[idx], activeTrip.id, dayId, idx);
-        await supabase.from('activities').upsert(actPayload);
-      }
-    }
+    await applyDayRewrite(dayId, newActs, `Before regenerating Day ${resolvedDayNumber}`);
   };
 
   const addExpense = async (expenseData: Omit<TripExpense, 'id' | 'created_at'>) => {
@@ -839,6 +1039,10 @@ export const TripProvider: React.FC<{ children: React.ReactNode }> = ({ children
         deleteActivity,
         reorderActivities,
         regenerateDay,
+        previewRegenerateDay,
+        applyDayRewrite,
+        listDayVersions,
+        restoreDayVersion,
         addExpense,
         deleteExpense,
         addCollaborator,

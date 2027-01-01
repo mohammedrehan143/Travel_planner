@@ -3,10 +3,32 @@ import { AuthenticatedRequest } from '../middleware/auth.js';
 import { AgentOrchestrator } from '../agent/orchestrator.js';
 import { AgentRunService } from '../services/agentRun.service.js';
 import { TripService } from '../services/trip.service.js';
+import { getAdminSupabase } from '../db/supabase.js';
 import { PlanTripRequest } from '../types/trip.types.js';
 import { processAgentChat, generateChatReply, isSimpleCourtesy } from '../agent/llm.client.js';
 import { detectCurrencyForDestination, getDefaultBudgetForCurrency } from '../integrations/currency.adapter.js';
 import { ConversationMemoryService } from '../services/conversationMemory.service.js';
+import { ItineraryVersionService } from '../services/itineraryVersion.service.js';
+import { PlacesAdapter } from '../integrations/places.adapter.js';
+
+const UUID_CHECK_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+async function tripExistsInDbForAnotherUser(tripId: string, userId: string): Promise<boolean> {
+  if (!UUID_CHECK_RE.test(tripId) || process.env.NODE_ENV === 'test') return false;
+  try {
+    const admin = getAdminSupabase();
+    const { data } = await (admin.from('trips') as any)
+      .select('id, user_id')
+      .eq('id', tripId)
+      .maybeSingle();
+    if (data && data.user_id !== userId) {
+      return true;
+    }
+  } catch {
+    // Ignore DB check errors
+  }
+  return false;
+}
 
 // Per-user planning quota window for chat-triggered trip generation (30 runs / 15 min)
 const CHAT_PLAN_WINDOW_MS = 15 * 60 * 1000;
@@ -361,8 +383,19 @@ export class AgentController {
         return;
       }
 
-      // Format as CompleteItinerary for agent modification
-      const mockItinerary: any = {
+      // Format real itinerary from DB rows (no hardcoded budget estimates or wrong-city fallback coords)
+      const resolvedCoords =
+        typeof trip.destination_lat === 'number' && typeof trip.destination_lng === 'number'
+          ? { lat: trip.destination_lat, lng: trip.destination_lng }
+          : await PlacesAdapter.getDestinationCoordinates(trip.destination).catch(() => ({ lat: 0, lng: 0 }));
+
+      const realEstimatedTotal = trip.days.reduce(
+        (sum: number, d: any) =>
+          sum + (d.activities || []).reduce((s: number, a: any) => s + Number(a.estimated_cost ?? a.estimatedCost ?? 0), 0),
+        0
+      );
+
+      const liveItinerary: any = {
         tripId: trip.id,
         title: trip.title,
         description: trip.description,
@@ -376,16 +409,15 @@ export class AgentController {
         interests: trip.interests,
         totalBudget: trip.total_budget,
         currency: trip.currency,
-        destinationCoordinates: {
-          lat: trip.destination_lat || 35.6762,
-          lng: trip.destination_lng || 139.6503
-        },
+        destinationCoordinates: resolvedCoords,
         days: trip.days.map((d: any) => ({
+          id: d.id,
           dayNumber: d.day_number,
           date: d.date,
           theme: d.theme,
           summary: d.summary,
-          activities: d.activities.map((a: any) => ({
+          activities: (d.activities || []).map((a: any) => ({
+            id: a.id,
             title: a.title,
             description: a.description,
             category: a.category,
@@ -396,36 +428,59 @@ export class AgentController {
             locationAddress: a.location_address,
             latitude: a.latitude,
             longitude: a.longitude,
-            estimatedCost: a.estimated_cost,
+            estimatedCost: Number(a.estimated_cost ?? 0),
             currency: a.currency,
             bookingRequired: a.booking_required,
             bookingStatus: a.booking_status,
+            notes: a.notes,
             orderIndex: a.order_index
           }))
         })),
         budgetBreakdown: {
           currency: trip.currency,
           totalBudget: trip.total_budget,
-          estimatedTotalCost: trip.total_budget * 0.9,
-          surplusOrDeficit: trip.total_budget * 0.1,
-          isWithinBudget: true,
+          estimatedTotalCost: realEstimatedTotal,
+          surplusOrDeficit: trip.total_budget - realEstimatedTotal,
+          isWithinBudget: realEstimatedTotal <= trip.total_budget,
           categories: {},
-          costPerTraveler: trip.total_budget / trip.traveler_count,
+          costPerTraveler: trip.total_budget / Math.max(1, trip.traveler_count || 1),
           recommendations: []
         }
       };
 
-      const result = await AgentOrchestrator.modifyItinerary(mockItinerary, {
+      const targetDayNum = targetDay || 1;
+      const previousDaySnapshot = liveItinerary.days.find((d: any) => d.dayNumber === targetDayNum);
+
+      const result = await AgentOrchestrator.modifyItinerary(liveItinerary, {
         tripId,
         instructions,
         targetDay
       });
 
+      let savedVersion: any = null;
+      if (previousDaySnapshot) {
+        savedVersion = await ItineraryVersionService.saveSnapshot({
+          tripId,
+          tripDayId: previousDaySnapshot.id || null,
+          dayNumber: targetDayNum,
+          reason: `Before modification: "${String(instructions || '').slice(0, 80)}"`,
+          snapshot: {
+            theme: previousDaySnapshot.theme,
+            summary: previousDaySnapshot.summary,
+            date: previousDaySnapshot.date,
+            activities: previousDaySnapshot.activities
+          },
+          createdBy: userId,
+          accessToken: req.user?.accessToken
+        });
+      }
+
       res.status(200).json({
         status: 'success',
         changeSummary: result.changeSummary,
         itinerary: result.modifiedItinerary,
-        validation: result.validation
+        validation: result.validation,
+        savedVersion
       });
     } catch (err: any) {
       res.status(500).json({
@@ -452,53 +507,147 @@ export class AgentController {
       }
       const customPacing = req.body.customPacing;
       const specificInterests = req.body.specificInterests || (req.body.focus ? [req.body.focus] : undefined);
+      const previewOnly = Boolean(req.body.preview);
+      const lockedActivityIds = Array.isArray(req.body.lockedActivityIds) ? req.body.lockedActivityIds : [];
+      const lockedActivities = Array.isArray(req.body.lockedActivities) ? req.body.lockedActivities : [];
 
       const trip = await TripService.getTripById(tripId, userId, req.user?.accessToken);
-      if (!trip) {
+      let resolvedTrip: any = trip;
+
+      if (trip) {
+        const isOwnerOrEditor =
+          trip.user_id === userId ||
+          (trip.collaborators || []).some((c: any) => c.userId === userId && c.role === 'editor');
+        if (!isOwnerOrEditor) {
+          console.warn(`[Security][Authz] Forbidden regenerateDay attempt: user=${userId} trip=${tripId}`);
+          res.status(403).json({ error: 'Forbidden', message: 'You do not have permission to modify this trip.' });
+          return;
+        }
+      } else if (req.body?.trip && typeof req.body.trip === 'object') {
+        if (await tripExistsInDbForAnotherUser(tripId, userId)) {
+          res.status(403).json({ error: 'Forbidden', message: 'You do not have permission to modify this trip.' });
+          return;
+        }
+        const bodyTrip = req.body.trip;
+        const bodyDays = Array.isArray(bodyTrip.days) && bodyTrip.days.length > 0
+          ? bodyTrip.days
+          : [{ day_number: dayNumber, date: bodyTrip.start_date || new Date().toISOString().split('T')[0], theme: '', summary: '', activities: [] }];
+        resolvedTrip = {
+          id: tripId,
+          destination: bodyTrip.destination || 'Goa, India',
+          currency: bodyTrip.currency || 'INR',
+          total_budget: Number(bodyTrip.total_budget ?? bodyTrip.totalBudget ?? 20000),
+          destination_lat: bodyTrip.destination_lat,
+          destination_lng: bodyTrip.destination_lng,
+          days: bodyDays
+        };
+      } else {
         res.status(404).json({ error: 'Trip Not Found', message: `Trip ${tripId} not found.` });
         return;
       }
-      const isOwnerOrEditor =
-        trip.user_id === userId ||
-        (trip.collaborators || []).some((c: any) => c.userId === userId && c.role === 'editor');
-      if (!isOwnerOrEditor) {
-        console.warn(`[Security][Authz] Forbidden regenerateDay attempt: user=${userId} trip=${tripId}`);
-        res.status(403).json({ error: 'Forbidden', message: 'You do not have permission to modify this trip.' });
-        return;
-      }
 
-      const mockItinerary: any = {
-        tripId: trip.id,
-        destination: trip.destination,
-        currency: trip.currency,
-        totalBudget: trip.total_budget,
-        destinationCoordinates: {
-          lat: trip.destination_lat || 35.6762,
-          lng: trip.destination_lng || 139.6503
-        },
-        days: trip.days.map((d: any) => ({
-          dayNumber: d.day_number,
-          date: d.date,
-          theme: d.theme,
-          summary: d.summary,
-          activities: d.activities || []
+      const resolvedCoords =
+        typeof resolvedTrip.destination_lat === 'number' && typeof resolvedTrip.destination_lng === 'number'
+          ? { lat: resolvedTrip.destination_lat, lng: resolvedTrip.destination_lng }
+          : await PlacesAdapter.getDestinationCoordinates(resolvedTrip.destination).catch(() => ({ lat: 0, lng: 0 }));
+
+      const normalizedDays = (resolvedTrip.days || []).map((d: any) => ({
+        id: d.id,
+        dayNumber: d.day_number ?? d.dayNumber ?? dayNumber,
+        date: d.date,
+        theme: d.theme || '',
+        summary: d.summary || '',
+        activities: (d.activities || []).map((a: any, idx: number) => ({
+          id: a.id,
+          title: a.title || 'Untitled Activity',
+          description: a.description || '',
+          category: a.category || 'sightseeing',
+          startTime: a.startTime || a.start_time || '09:00',
+          endTime: a.endTime || a.end_time || '10:30',
+          durationMinutes: Number(a.durationMinutes ?? a.duration_minutes ?? 90),
+          locationName: a.locationName || a.location_name || a.title || '',
+          locationAddress: a.locationAddress || a.location_address || '',
+          latitude: Number(a.latitude ?? resolvedCoords.lat),
+          longitude: Number(a.longitude ?? resolvedCoords.lng),
+          estimatedCost: Number(a.estimatedCost ?? a.estimated_cost ?? 0),
+          currency: a.currency || resolvedTrip.currency || 'INR',
+          bookingRequired: Boolean(a.bookingRequired ?? a.booking_required),
+          bookingStatus: a.bookingStatus || a.booking_status || 'not_booked',
+          notes: a.notes,
+          orderIndex: typeof a.orderIndex === 'number' ? a.orderIndex : (typeof a.order_index === 'number' ? a.order_index : idx),
+          locked: Boolean(a.locked) || (a.id && lockedActivityIds.includes(a.id))
         })),
-        budgetBreakdown: { estimatedTotalCost: 1000 }
+        dayEstimatedCost: (d.activities || []).reduce(
+          (s: number, a: any) => s + Number(a.estimatedCost ?? a.estimated_cost ?? 0),
+          0
+        )
+      }));
+
+      const realEstimatedCost = normalizedDays.reduce((sum: number, d: any) => sum + d.dayEstimatedCost, 0);
+
+      const liveItinerary: any = {
+        tripId: resolvedTrip.id,
+        destination: resolvedTrip.destination,
+        currency: resolvedTrip.currency,
+        totalBudget: resolvedTrip.total_budget,
+        destinationCoordinates: resolvedCoords,
+        days: normalizedDays,
+        budgetBreakdown: { estimatedTotalCost: realEstimatedCost }
       };
 
-      const result = await AgentOrchestrator.regenerateDay(mockItinerary, {
+      const result = await AgentOrchestrator.regenerateDay(liveItinerary, {
         tripId,
         dayNumber,
         customPacing,
-        specificInterests
+        specificInterests,
+        lockedActivityIds,
+        lockedActivities,
+        preview: previewOnly
+      });
+
+      // In preview mode, do NOT save or overwrite anything yet — let the traveler approve first
+      if (previewOnly) {
+        res.status(200).json({
+          status: 'preview',
+          previewOnly: true,
+          dayNumber,
+          previousDay: result.previousDay,
+          proposedDay: result.regeneratedDay,
+          day: result.regeneratedDay,
+          regeneratedDay: result.regeneratedDay,
+          diff: result.diff,
+          validation: result.validation
+        });
+        return;
+      }
+
+      // Direct apply: always save a snapshot of the previous day first for instant rollback
+      const savedVersion = await ItineraryVersionService.saveSnapshot({
+        tripId,
+        tripDayId: result.previousDay.id || null,
+        dayNumber,
+        reason: req.body.reason || `Before regenerating Day ${dayNumber}`,
+        snapshot: {
+          theme: result.previousDay.theme,
+          summary: result.previousDay.summary,
+          date: result.previousDay.date,
+          activities: result.previousDay.activities,
+          dayEstimatedCost: result.previousDay.dayEstimatedCost
+        },
+        createdBy: userId,
+        accessToken: req.user?.accessToken
       });
 
       res.status(200).json({
         status: 'success',
+        previewOnly: false,
         dayNumber,
+        previousDay: result.previousDay,
         day: result.regeneratedDay,
         regeneratedDay: result.regeneratedDay,
-        validation: result.validation
+        diff: result.diff,
+        validation: result.validation,
+        savedVersion
       });
     } catch (err: any) {
       res.status(500).json({
@@ -522,23 +671,62 @@ export class AgentController {
       }
 
       const trip = await TripService.getTripById(tripId, userId, req.user?.accessToken);
-      if (!trip) {
+      let days: any[] = [];
+      let totalBudget = 0;
+
+      if (trip) {
+        totalBudget = Number(trip.total_budget) || 0;
+        days = trip.days.map((d: any) => ({
+          dayNumber: d.day_number,
+          date: d.date,
+          theme: d.theme,
+          summary: d.summary,
+          activities: (d.activities || []).map((a: any) => ({
+            ...a,
+            startTime: a.start_time || a.startTime,
+            endTime: a.end_time || a.endTime,
+            estimatedCost: a.estimated_cost || a.estimatedCost || 0
+          }))
+        }));
+      } else if (req.body?.trip && typeof req.body.trip === 'object') {
+        if (await tripExistsInDbForAnotherUser(tripId, userId)) {
+          res.status(403).json({ error: 'Forbidden', message: 'You do not have permission to validate this trip.' });
+          return;
+        }
+        const bodyTrip = req.body.trip;
+        const bodyActs = Array.isArray(req.body.activities) ? req.body.activities : [];
+        totalBudget = Number(bodyTrip.total_budget ?? bodyTrip.totalBudget ?? 0);
+        days = Array.isArray(bodyTrip.days) && bodyTrip.days.length > 0
+          ? bodyTrip.days.map((d: any, idx: number) => ({
+              dayNumber: d.day_number ?? d.dayNumber ?? idx + 1,
+              date: d.date || bodyTrip.start_date || new Date().toISOString().split('T')[0],
+              theme: d.theme || '',
+              summary: d.summary || '',
+              activities: (d.activities || []).map((a: any) => ({
+                ...a,
+                startTime: a.start_time || a.startTime || '09:00',
+                endTime: a.end_time || a.endTime || '11:00',
+                estimatedCost: Number(a.estimated_cost ?? a.estimatedCost ?? 0)
+              }))
+            }))
+          : [
+              {
+                dayNumber: 1,
+                date: bodyTrip.start_date || new Date().toISOString().split('T')[0],
+                theme: bodyTrip.title || 'Day 1',
+                summary: '',
+                activities: bodyActs.map((a: any) => ({
+                  ...a,
+                  startTime: a.start_time || a.startTime || '09:00',
+                  endTime: a.end_time || a.endTime || '11:00',
+                  estimatedCost: Number(a.estimated_cost ?? a.estimatedCost ?? 0)
+                }))
+              }
+            ];
+      } else {
         res.status(404).json({ error: 'Trip Not Found', message: `Trip ${tripId} not found.` });
         return;
       }
-
-      const days = trip.days.map((d: any) => ({
-        dayNumber: d.day_number,
-        date: d.date,
-        theme: d.theme,
-        summary: d.summary,
-        activities: (d.activities || []).map((a: any) => ({
-          ...a,
-          startTime: a.start_time || a.startTime,
-          endTime: a.end_time || a.endTime,
-          estimatedCost: a.estimated_cost || a.estimatedCost || 0
-        }))
-      }));
 
       const totalActivitiesCost = days.reduce(
         (sum: number, d: any) => sum + d.activities.reduce((s: number, a: any) => s + (a.estimatedCost || 0), 0),
@@ -547,7 +735,7 @@ export class AgentController {
 
       const validation = (await import('../agent/validator.js')).ItineraryValidator.validate(
         days as any,
-        trip.total_budget,
+        totalBudget,
         totalActivitiesCost
       );
 
